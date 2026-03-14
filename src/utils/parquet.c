@@ -370,6 +370,7 @@ parquet_writer_t* parquet_writer_create(const char* filename,
             ptype,
             NULL,
             CARQUET_REPETITION_REQUIRED,
+            0,
             0
         );
 
