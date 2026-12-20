@@ -12,6 +12,7 @@
 #include "cchem/canonicalizer/parser.h"
 #include "cchem/canonicalizer/smiles_writer.h"
 #include "cchem/canonicalizer/ring_finder.h"
+#include "cchem/canonicalizer/stereo.h"
 
 /* Default sanitization options */
 const sanitize_options_t SANITIZE_OPTIONS_DEFAULT = {
@@ -114,7 +115,7 @@ static int count_fragment_heavy_atoms(const molecule_t* mol, int fragment_idx) {
     int count = 0;
     for (int i = 0; i < mol->num_atoms; i++) {
         if (mol->fragment_ids[i] == fragment_idx &&
-            mol->atoms[i].element != ELEM_H) {
+            element_is_heavy(mol->atoms[i].element)) {
             count++;
         }
     }
@@ -122,7 +123,9 @@ static int count_fragment_heavy_atoms(const molecule_t* mol, int fragment_idx) {
 }
 
 /* Check if fragment contains carbon */
-static bool fragment_contains_carbon(const molecule_t* mol, int fragment_idx) {
+bool molecule_fragment_is_organic(const molecule_t* mol, int fragment_idx) {
+    if (!mol || !mol->fragment_ids || fragment_idx < 0 || fragment_idx >= mol->num_fragments)
+        return false;
     for (int i = 0; i < mol->num_atoms; i++) {
         if (mol->fragment_ids[i] == fragment_idx &&
             mol->atoms[i].element == ELEM_C) {
@@ -197,10 +200,6 @@ bool molecule_fragment_is_salt(const molecule_t* mol, int fragment_idx) {
     return false;
 }
 
-bool molecule_fragment_is_organic(const molecule_t* mol, int fragment_idx) {
-    return fragment_contains_carbon(mol, fragment_idx);
-}
-
 cchem_status_t molecule_get_fragment_info(molecule_t* mol,
                                           int* num_fragments,
                                           int* largest_fragment_idx,
@@ -239,136 +238,103 @@ cchem_status_t molecule_get_fragment_info(molecule_t* mol,
     return CCHEM_OK;
 }
 
+/* A descriptor can be requested directly after any edit. Commit only
+ * a complete graph, with fresh ring indices and fragment IDs. */
+static cchem_status_t replace_graph(molecule_t* mol, molecule_t* next) {
+    cchem_status_t status = molecule_find_rings(next);
+    if (status == CCHEM_OK) {
+        molecule_calc_implicit_h(next);
+        free(next->canon_order);
+        next->canon_order = NULL;
+        next->is_canonical = false;
+        /* Text descriptors always refer to the original input. */
+        free(next->original_smiles);
+        next->original_smiles = mol->original_smiles;
+        mol->original_smiles = NULL;
+        molecule_t old = *mol;
+        *mol = *next;
+        *next = old;
+    }
+    molecule_free(next);
+    return status;
+}
+
+/* Index changes from removing components and from suppressing H need
+ * the same remapping, including the input order of stereo neighbors. */
+static cchem_status_t filter_atoms(molecule_t* mol, const bool* remove, bool fold_h) {
+    int kept = 0;
+    for (int i = 0; i < mol->num_atoms; i++) kept += !remove[i];
+    if (kept == mol->num_atoms) return CCHEM_OK;
+    if (!kept) return CCHEM_ERROR_INVALID_INPUT;
+
+    int* map = malloc(mol->num_atoms * sizeof(*map));
+    if (!map) return CCHEM_ERROR_MEMORY;
+    for (int i = 0, k = 0; i < mol->num_atoms; i++)
+        map[i] = remove[i] ? -1 : k++;
+
+    molecule_t* next = molecule_create_with_capacity(kept, mol->num_bonds);
+    if (!next) goto memory_error;
+    for (int i = 0; i < mol->num_atoms; i++) {
+        if (remove[i]) continue;
+        const atom_t* a = &mol->atoms[i];
+        atom_t copy = *a;
+        copy.num_neighbors = copy.total_bond_order = copy.num_stereo_neighbors = 0;
+        for (int j = 0; j < a->num_stereo_neighbors; j++) {
+            int neighbor = map[a->stereo_neighbors[j]];
+            if (neighbor >= 0) {
+                copy.stereo_neighbors[copy.num_stereo_neighbors++] = neighbor;
+            } else if (fold_h) {
+                /* Virtual H comes first at a root and second elsewhere. */
+                if (!j) copy.stereo_has_previous = false;
+                if ((j - (int)copy.stereo_has_previous) % 2) stereo_invert_chirality(&copy);
+            }
+        }
+        if (fold_h) {
+            for (int j = 0; j < a->num_neighbors; j++)
+                copy.implicit_h_count += remove[a->neighbors[j]];
+            if (copy.h_count >= 0) copy.h_count = copy.implicit_h_count;
+        }
+        if (molecule_add_atom_full(next, &copy) < 0) goto memory_error;
+    }
+    for (int j = 0; j < mol->num_bonds; j++) {
+        const bond_t* b = &mol->bonds[j];
+        int u = map[b->atom1], v = map[b->atom2];
+        if (u < 0 || v < 0) continue;
+        int idx = molecule_add_bond(next, u, v, b->type);
+        if (idx < 0) goto memory_error;
+        next->bonds[idx].stereo = b->stereo;
+        next->bonds[idx].stereo_type = b->stereo_type;
+        next->bonds[idx].stereo_atom = b->stereo_atom < 0 ? -1 : map[b->stereo_atom];
+    }
+    free(map);
+    if (fold_h) {
+        /* Removing H can expose a lower allowed valence, e.g. S(IV)
+         * becomes indistinguishable from S(II) without a bracket count. */
+        for (int i = 0; i < next->num_atoms; i++) {
+            atom_t* a = &next->atoms[i];
+            if (a->h_count < 0 && atom_calc_implicit_h(a, next) != a->implicit_h_count)
+                a->h_count = a->implicit_h_count;
+        }
+    }
+    return replace_graph(mol, next);
+
+memory_error:
+    free(map);
+    molecule_free(next);
+    return CCHEM_ERROR_MEMORY;
+}
+
 cchem_status_t molecule_keep_fragment(molecule_t* mol, int fragment_idx) {
-    if (!mol || !mol->fragment_ids) return CCHEM_ERROR_INVALID_INPUT;
-    if (fragment_idx < 0 || fragment_idx >= mol->num_fragments) {
+    if (!mol || !mol->fragment_ids || fragment_idx < 0 || fragment_idx >= mol->num_fragments)
         return CCHEM_ERROR_INVALID_INPUT;
-    }
 
-    /* Mark atoms to remove (those not in the target fragment) */
-    bool* remove = (bool*)calloc(mol->num_atoms, sizeof(bool));
+    bool* remove = malloc(mol->num_atoms * sizeof(*remove));
     if (!remove) return CCHEM_ERROR_MEMORY;
-
-    int remove_count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->fragment_ids[i] != fragment_idx) {
-            remove[i] = true;
-            remove_count++;
-        }
-    }
-
-    if (remove_count == 0) {
-        free(remove);
-        return CCHEM_OK;
-    }
-
-    /* Build new molecule with only the desired fragment */
-    molecule_t* new_mol = molecule_create_with_capacity(
-        mol->num_atoms - remove_count,
-        mol->num_bonds);
-
-    if (!new_mol) {
-        free(remove);
-        return CCHEM_ERROR_MEMORY;
-    }
-
-    /* Map old indices to new indices */
-    int* index_map = (int*)calloc(mol->num_atoms, sizeof(int));
-    if (!index_map) {
-        free(remove);
-        molecule_free(new_mol);
-        return CCHEM_ERROR_MEMORY;
-    }
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        index_map[i] = -1;
-    }
-
-    /* Copy atoms from the target fragment */
-    int new_idx = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (!remove[i]) {
-            atom_t atom_copy;
-            atom_copy = mol->atoms[i];
-
-            /* Reset neighbor info (will be rebuilt) */
-            atom_copy.num_neighbors = 0;
-            atom_copy.num_stereo_neighbors = 0;
-
-            molecule_add_atom_full(new_mol, &atom_copy);
-            index_map[i] = new_idx++;
-        }
-    }
-
-    /* Copy bonds within the fragment */
-    for (int b = 0; b < mol->num_bonds; b++) {
-        int a1 = mol->bonds[b].atom1;
-        int a2 = mol->bonds[b].atom2;
-
-        if (index_map[a1] >= 0 && index_map[a2] >= 0) {
-            molecule_add_bond(new_mol, index_map[a1], index_map[a2],
-                              mol->bonds[b].type);
-        }
-    }
-
-    /* Update stereo neighbor indices for chirality */
-    for (int i = 0; i < new_mol->num_atoms; i++) {
-        atom_t* atom = &new_mol->atoms[i];
-        int old_idx = -1;
-
-        /* Find original atom index */
-        for (int j = 0; j < mol->num_atoms; j++) {
-            if (index_map[j] == i) {
-                old_idx = j;
-                break;
-            }
-        }
-
-        if (old_idx >= 0 && mol->atoms[old_idx].num_stereo_neighbors > 0) {
-            atom->num_stereo_neighbors = 0;
-            for (int s = 0; s < mol->atoms[old_idx].num_stereo_neighbors; s++) {
-                int old_neighbor = mol->atoms[old_idx].stereo_neighbors[s];
-                if (index_map[old_neighbor] >= 0) {
-                    atom->stereo_neighbors[atom->num_stereo_neighbors++] =
-                        index_map[old_neighbor];
-                }
-            }
-        }
-    }
-
-    /* Replace original molecule contents with new */
-    /* Swap atoms */
-    atom_t* old_atoms = mol->atoms;
-    mol->atoms = new_mol->atoms;
-    new_mol->atoms = old_atoms;
-    mol->num_atoms = new_mol->num_atoms;
-    int old_cap = mol->atoms_capacity;
-    mol->atoms_capacity = new_mol->atoms_capacity;
-    new_mol->atoms_capacity = old_cap;
-
-    /* Swap bonds */
-    bond_t* old_bonds = mol->bonds;
-    mol->bonds = new_mol->bonds;
-    new_mol->bonds = old_bonds;
-    mol->num_bonds = new_mol->num_bonds;
-    old_cap = mol->bonds_capacity;
-    mol->bonds_capacity = new_mol->bonds_capacity;
-    new_mol->bonds_capacity = old_cap;
-
-    /* Reset fragment and ring info (needs recomputation) */
-    if (mol->fragment_ids) {
-        free(mol->fragment_ids);
-        mol->fragment_ids = NULL;
-    }
-    mol->num_fragments = 0;
-    mol->rings_computed = false;
-    mol->is_canonical = false;
-
+    for (int i = 0; i < mol->num_atoms; i++)
+        remove[i] = mol->fragment_ids[i] != fragment_idx;
+    cchem_status_t status = filter_atoms(mol, remove, false);
     free(remove);
-    free(index_map);
-    molecule_free(new_mol);
-
-    return CCHEM_OK;
+    return status;
 }
 
 cchem_status_t molecule_unsalt(molecule_t* mol, const sanitize_options_t* options) {
@@ -426,7 +392,7 @@ cchem_status_t molecule_unsalt(molecule_t* mol, const sanitize_options_t* option
     if (best_fragment < 0) {
         for (int f = 0; f < mol->num_fragments; f++) {
             int heavy_atoms = count_fragment_heavy_atoms(mol, f);
-            if (heavy_atoms > best_heavy_atoms) {
+            if (best_fragment < 0 || heavy_atoms > best_heavy_atoms) {
                 best_heavy_atoms = heavy_atoms;
                 best_fragment = f;
             }
@@ -445,352 +411,135 @@ cchem_status_t molecule_aromatize(molecule_t* mol) {
     return molecule_perceive_aromaticity(mol);
 }
 
-/* Kekulization state for backtracking */
-typedef struct {
-    molecule_t* mol;
-    int* arom_bond_idx;
-    int num_arom_bonds;
-    bool* bond_is_double;
-    bool* has_double;
-} kekule_state_t;
-
-/* Check if current assignment is valid for an atom */
-static bool kekule_atom_valid(kekule_state_t* state, int atom_idx) {
-    atom_t* atom = &state->mol->atoms[atom_idx];
-
-    /* Count double bonds to this atom */
-    int double_count = 0;
-    if (state->has_double[atom_idx]) {
-        double_count++;
-    }
-
-    for (int i = 0; i < state->num_arom_bonds; i++) {
-        int b = state->arom_bond_idx[i];
-        bond_t* bond = &state->mol->bonds[b];
-        if ((bond->atom1 == atom_idx || bond->atom2 == atom_idx) &&
-            state->bond_is_double[i]) {
-            double_count++;
-        }
-    }
-
-    /* Each sp2 carbon should have exactly one double bond */
-    /* Heteroatoms may have zero (lone pair) or one */
-    if (atom->element == ELEM_C) {
-        return double_count <= 1;
-    } else if (atom->element == ELEM_N || atom->element == ELEM_O ||
-               atom->element == ELEM_S) {
-        return double_count <= 1;
-    }
-
-    return true;
-}
-
-/* Check if assignment is complete and valid */
-static bool kekule_is_complete(kekule_state_t* state) {
-    /* Check all aromatic atoms have valid configuration */
-    bool* checked = (bool*)calloc(state->mol->num_atoms, sizeof(bool));
-
-    for (int i = 0; i < state->num_arom_bonds; i++) {
-        int b = state->arom_bond_idx[i];
-        bond_t* bond = &state->mol->bonds[b];
-
-        if (!checked[bond->atom1]) {
-            checked[bond->atom1] = true;
-            int double_count = 0;
-            if (state->has_double[bond->atom1]) double_count++;
-
-            for (int j = 0; j < state->num_arom_bonds; j++) {
-                int b2 = state->arom_bond_idx[j];
-                bond_t* bond2 = &state->mol->bonds[b2];
-                if ((bond2->atom1 == bond->atom1 || bond2->atom2 == bond->atom1) &&
-                    state->bond_is_double[j]) {
-                    double_count++;
-                }
-            }
-
-            /* Carbon must have exactly one double bond */
-            if (state->mol->atoms[bond->atom1].element == ELEM_C &&
-                double_count != 1) {
-                free(checked);
-                return false;
-            }
-        }
-
-        if (!checked[bond->atom2]) {
-            checked[bond->atom2] = true;
-            int double_count = 0;
-            if (state->has_double[bond->atom2]) double_count++;
-
-            for (int j = 0; j < state->num_arom_bonds; j++) {
-                int b2 = state->arom_bond_idx[j];
-                bond_t* bond2 = &state->mol->bonds[b2];
-                if ((bond2->atom1 == bond->atom2 || bond2->atom2 == bond->atom2) &&
-                    state->bond_is_double[j]) {
-                    double_count++;
-                }
-            }
-
-            if (state->mol->atoms[bond->atom2].element == ELEM_C &&
-                double_count != 1) {
-                free(checked);
-                return false;
-            }
-        }
-    }
-
-    free(checked);
-    return true;
-}
-
-/* Backtracking solver for Kekule assignment */
-static bool kekule_solve(kekule_state_t* state, int bond_idx) {
-    if (bond_idx >= state->num_arom_bonds) {
-        return kekule_is_complete(state);
-    }
-
-    int b = state->arom_bond_idx[bond_idx];
-    bond_t* bond = &state->mol->bonds[b];
-
-    /* Try assigning as double bond */
-    state->bond_is_double[bond_idx] = true;
-    if (kekule_atom_valid(state, bond->atom1) &&
-        kekule_atom_valid(state, bond->atom2)) {
-        if (kekule_solve(state, bond_idx + 1)) {
-            return true;
-        }
-    }
-
-    /* Try assigning as single bond */
-    state->bond_is_double[bond_idx] = false;
-    if (kekule_solve(state, bond_idx + 1)) {
-        return true;
-    }
-
+/* Adjacent opposite charges often encode the bonding itself (nitro,
+ * amine oxide, azide). Proton transfer would change these groups. */
+static bool opposite_neighbor(const molecule_t* mol, const atom_t* a) {
+    for (int j = 0; j < a->num_neighbors; j++)
+        if (mol->atoms[a->neighbors[j]].charge * a->charge < 0) return true;
     return false;
-}
-
-cchem_status_t molecule_kekulize(molecule_t* mol) {
-    if (!mol) return CCHEM_ERROR_INVALID_INPUT;
-
-    /* Collect aromatic bonds */
-    kekule_state_t state;
-    state.mol = mol;
-    state.arom_bond_idx = (int*)malloc(mol->num_bonds * sizeof(int));
-    if (!state.arom_bond_idx) return CCHEM_ERROR_MEMORY;
-
-    state.num_arom_bonds = 0;
-
-    /* Track which atoms are in aromatic system */
-    bool* in_aromatic = (bool*)calloc(mol->num_atoms, sizeof(bool));
-    if (!in_aromatic) {
-        free(state.arom_bond_idx);
-        return CCHEM_ERROR_MEMORY;
-    }
-
-    for (int b = 0; b < mol->num_bonds; b++) {
-        if (mol->bonds[b].type == BOND_AROMATIC ||
-            mol->bonds[b].type == BOND_RING_AROMATIC) {
-            state.arom_bond_idx[state.num_arom_bonds++] = b;
-            in_aromatic[mol->bonds[b].atom1] = true;
-            in_aromatic[mol->bonds[b].atom2] = true;
-        }
-    }
-
-    if (state.num_arom_bonds == 0) {
-        free(state.arom_bond_idx);
-        free(in_aromatic);
-        return CCHEM_OK;
-    }
-
-    /* Mark atoms that have double bonds from NON-aromatic bonds */
-    state.has_double = (bool*)calloc(mol->num_atoms, sizeof(bool));
-    if (!state.has_double) {
-        free(state.arom_bond_idx);
-        free(in_aromatic);
-        return CCHEM_ERROR_MEMORY;
-    }
-
-    for (int b = 0; b < mol->num_bonds; b++) {
-        if (mol->bonds[b].type == BOND_DOUBLE) {
-            int a1 = mol->bonds[b].atom1;
-            int a2 = mol->bonds[b].atom2;
-
-            if (!in_aromatic[a1]) {
-                state.has_double[a1] = true;
-            }
-            if (!in_aromatic[a2]) {
-                state.has_double[a2] = true;
-            }
-            /* Exocyclic double bond satisfies the aromatic atom */
-            if (in_aromatic[a1] && !in_aromatic[a2]) {
-                state.has_double[a1] = true;
-            }
-            if (in_aromatic[a2] && !in_aromatic[a1]) {
-                state.has_double[a2] = true;
-            }
-        }
-    }
-
-    free(in_aromatic);
-
-    /* Initialize bond assignment */
-    state.bond_is_double = (bool*)calloc(state.num_arom_bonds, sizeof(bool));
-    if (!state.bond_is_double) {
-        free(state.arom_bond_idx);
-        free(state.has_double);
-        return CCHEM_ERROR_MEMORY;
-    }
-
-    /* Solve using backtracking */
-    bool success = kekule_solve(&state, 0);
-
-    if (success) {
-        /* Apply the solution */
-        for (int i = 0; i < state.num_arom_bonds; i++) {
-            int b = state.arom_bond_idx[i];
-            mol->bonds[b].type = state.bond_is_double[i] ? BOND_DOUBLE : BOND_SINGLE;
-            mol->bonds[b].aromatic = false;
-        }
-
-        /* Clear aromatic flags on atoms */
-        for (int i = 0; i < mol->num_atoms; i++) {
-            mol->atoms[i].aromatic = false;
-        }
-    }
-
-    free(state.bond_is_double);
-    free(state.has_double);
-    free(state.arom_bond_idx);
-
-    return success ? CCHEM_OK : CCHEM_ERROR_INVALID_INPUT;
 }
 
 cchem_status_t molecule_neutralize(molecule_t* mol, const sanitize_options_t* options) {
     if (!mol) return CCHEM_ERROR_INVALID_INPUT;
-
     const sanitize_options_t* opts = options ? options : &SANITIZE_OPTIONS_DEFAULT;
 
-    for (int i = 0; i < mol->num_atoms; i++) {
-        atom_t* atom = &mol->atoms[i];
-
-        if (atom->charge == 0) continue;
-
-        /* Skip quaternary nitrogen if requested */
-        if (opts->preserve_quaternary_n &&
-            atom->element == ELEM_N &&
-            atom->charge > 0 &&
-            atom->num_neighbors >= 4) {
-            continue;
-        }
-
-        /* Neutralize positively charged atoms */
-        if (atom->charge > 0 && opts->neutralize_bases) {
-            /* R-NH3+ -> R-NH2: reduce charge, remove H */
-            if (atom->element == ELEM_N) {
-                /* First try to remove from explicit h_count */
-                while (atom->charge > 0 && atom->h_count > 0) {
-                    atom->charge--;
-                    atom->h_count--;
+    /* Fold only the ordinary H vertices needed for deprotonation. A
+     * quaternary ammonium with four heavy neighbors has no such H. */
+    bool* fold = NULL;
+    if (opts->neutralize_bases) {
+        for (int i = 0; i < mol->num_atoms; i++) {
+            const atom_t* a = &mol->atoms[i];
+            int need = a->charge - a->implicit_h_count;
+            if (need <= 0 || (a->element != ELEM_N && a->element != ELEM_O) ||
+                opposite_neighbor(mol, a)) continue;
+            for (int j = 0; j < a->num_neighbors && need; j++) {
+                const atom_t* h = &mol->atoms[a->neighbors[j]];
+                if (h->element != ELEM_H || h->charge || h->isotope || h->atom_class ||
+                    h->num_neighbors != 1) continue;
+                if (!fold) {
+                    fold = calloc(mol->num_atoms, sizeof(*fold));
+                    if (!fold) return CCHEM_ERROR_MEMORY;
                 }
-                /* Then from implicit */
-                while (atom->charge > 0 && atom->implicit_h_count > 0) {
-                    atom->charge--;
-                    atom->implicit_h_count--;
-                }
-            }
-            /* R-OH2+ -> R-OH */
-            else if (atom->element == ELEM_O) {
-                while (atom->charge > 0 && atom->h_count > 0) {
-                    atom->charge--;
-                    atom->h_count--;
-                }
-                while (atom->charge > 0 && atom->implicit_h_count > 0) {
-                    atom->charge--;
-                    atom->implicit_h_count--;
-                }
+                fold[h->index] = true;
+                need--;
             }
         }
-
-        /* Neutralize negatively charged atoms */
-        if (atom->charge < 0 && opts->neutralize_acids) {
-            /* R-O- -> R-OH: add proton */
-            if (atom->element == ELEM_O || atom->element == ELEM_S) {
-                while (atom->charge < 0) {
-                    atom->charge++;
-                    /*
-                     * For bracket atoms where H was explicitly specified (h_count > 0),
-                     * keep using h_count. For atoms like [O-] where h_count=0 (no H written),
-                     * convert to implicit H to avoid unnecessary brackets in output.
-                     */
-                    if (atom->h_count > 0) {
-                        atom->h_count++;
-                    } else {
-                        atom->h_count = -1;  /* Convert to implicit */
-                        atom->implicit_h_count++;
-                    }
-                }
-            }
-            /* R-N- -> R-NH: add proton (rare) */
-            else if (atom->element == ELEM_N) {
-                while (atom->charge < 0) {
-                    atom->charge++;
-                    if (atom->h_count > 0) {
-                        atom->h_count++;
-                    } else {
-                        atom->h_count = -1;
-                        atom->implicit_h_count++;
-                    }
-                }
-            }
+        if (fold) {
+            cchem_status_t status = filter_atoms(mol, fold, true);
+            free(fold);
+            if (status != CCHEM_OK) return status;
         }
     }
 
+    for (int i = 0; i < mol->num_atoms; i++) {
+        atom_t* a = &mol->atoms[i];
+        if (!a->charge || opposite_neighbor(mol, a)) continue;
+        bool no = a->element == ELEM_N || a->element == ELEM_O;
+        if (a->charge > 0) {
+            if (!opts->neutralize_bases || !no || !a->implicit_h_count) continue;
+            int n = a->charge < a->implicit_h_count ? a->charge : a->implicit_h_count;
+            a->charge -= n;
+            a->implicit_h_count -= n;
+        } else {
+            if (!opts->neutralize_acids || (!no && a->element != ELEM_S)) continue;
+            if (a->implicit_h_count - a->charge > MAX_BRACKET_H) continue;
+            a->implicit_h_count -= a->charge;
+            a->charge = 0;
+        }
+        /* h_count specifies the same hydrogens as implicit_h_count,
+         * never an additional reservoir of protons. */
+        a->h_count = -1;
+        if (atom_calc_implicit_h(a, mol) != a->implicit_h_count)
+            a->h_count = a->implicit_h_count;
+        mol->is_canonical = false;
+    }
+    molecule_calc_implicit_h(mol);
     return CCHEM_OK;
+}
+
+/* Use one charge-separated representation for oxohalogen groups
+ * (e.g. perchlorate). A carbon-bound hypervalent iodine has different
+ * chemistry. Require oxygen neighbors throughout, and preserve net charge. */
+static void normalize_oxohalogen(molecule_t* mol, atom_t* atom) {
+    int doubles = 0;
+    for (int j = 0; j < atom->num_neighbors; j++) {
+        const atom_t* other = &mol->atoms[atom->neighbors[j]];
+        const bond_t* bond = &mol->bonds[atom->neighbor_bonds[j]];
+        if (other->element != ELEM_O) return;
+        if (bond->type == BOND_DOUBLE) {
+            if (other->charge || other->num_neighbors != 1 || other->h_count > 0) return;
+            doubles++;
+        } else if (bond_get_order(bond) != 1) return;
+    }
+    int valence = atom->num_neighbors + doubles;
+    if (!doubles || atom->h_count > 0 || (valence != 3 && valence != 5 && valence != 7)) return;
+    for (int j = 0; j < atom->num_neighbors; j++) {
+        bond_t* bond = &mol->bonds[atom->neighbor_bonds[j]];
+        if (bond->type != BOND_DOUBLE) continue;
+        bond->type = BOND_SINGLE;
+        mol->atoms[atom->neighbors[j]].charge = -1;
+        atom->charge++;
+    }
 }
 
 cchem_status_t molecule_normalize(molecule_t* mol) {
     if (!mol) return CCHEM_ERROR_INVALID_INPUT;
 
-    /* Normalize nitro groups: N(=O)=O or [N+](=O)[O-] -> canonical form */
+    /* Neutral, pentavalent nitrogen is often used for nitro groups and
+     * amine oxides in older SMILES. Preserve protonation and already
+     * charge-separated structures (including isotope-labelled oxygens). */
     for (int i = 0; i < mol->num_atoms; i++) {
-        atom_t* atom = &mol->atoms[i];
-
-        if (atom->element != ELEM_N) continue;
-
-        /* Check for nitro pattern: N connected to 2 oxygens */
-        int oxygen_count = 0;
-        int oxygen_neighbors[2] = {-1, -1};
-
-        for (int j = 0; j < atom->num_neighbors; j++) {
-            int neighbor_idx = atom->neighbors[j];
-            atom_t* neighbor = &mol->atoms[neighbor_idx];
-
-            if (neighbor->element == ELEM_O && neighbor->num_neighbors == 1) {
-                if (oxygen_count < 2) {
-                    oxygen_neighbors[oxygen_count] = neighbor_idx;
-                }
-                oxygen_count++;
-            }
+        atom_t* n = &mol->atoms[i];
+        if (n->charge) continue;
+        if (n->element == ELEM_Cl || n->element == ELEM_Br || n->element == ELEM_I)
+            normalize_oxohalogen(mol, n);
+        if (n->element != ELEM_N) continue;
+        int valence = (n->h_count > 0 ? n->h_count : 0) + (n->aromatic ? 1 : 0);
+        int oxide = -1;
+        int triple_n = -1;
+        for (int j = 0; j < n->num_neighbors; j++) {
+            bond_t* bond = &mol->bonds[n->neighbor_bonds[j]];
+            atom_t* other = &mol->atoms[n->neighbors[j]];
+            valence += bond_get_int_order(bond);
+            if (other->element == ELEM_O && !other->charge &&
+                other->num_neighbors == 1 && bond->type == BOND_DOUBLE)
+                oxide = j;
+            else if (other->element == ELEM_N && !other->charge &&
+                     other->num_neighbors == 1 && other->h_count <= 0 &&
+                     bond->type == BOND_TRIPLE)
+                triple_n = j;
         }
-
-        /* Found nitro group */
-        if (oxygen_count == 2 && atom->num_neighbors == 3) {
-            /* Normalize to [N+](=O)[O-] form */
-            atom->charge = 1;
-
-            /* One oxygen double bonded, one single with negative charge */
-            for (int j = 0; j < 2; j++) {
-                if (oxygen_neighbors[j] >= 0) {
-                    int bond_idx = atom_get_bond_to(atom, oxygen_neighbors[j]);
-                    if (j == 0) {
-                        mol->bonds[bond_idx].type = BOND_DOUBLE;
-                        mol->atoms[oxygen_neighbors[j]].charge = 0;
-                    } else {
-                        mol->bonds[bond_idx].type = BOND_SINGLE;
-                        mol->atoms[oxygen_neighbors[j]].charge = -1;
-                    }
-                }
-            }
+        if (valence == 5 && oxide >= 0) {
+            n->charge = 1;
+            mol->atoms[n->neighbors[oxide]].charge = -1;
+            mol->bonds[n->neighbor_bonds[oxide]].type = BOND_SINGLE;
+        } else if (valence == 5 && triple_n >= 0 && n->num_neighbors == 2) {
+            /* Pentavalent azide / diazo: X=N#N -> X=[N+]=[N-] */
+            n->charge = 1;
+            atom_t* term = &mol->atoms[n->neighbors[triple_n]];
+            term->charge = -1;
+            if (term->h_count < 0) term->h_count = 0;
+            mol->bonds[n->neighbor_bonds[triple_n]].type = BOND_DOUBLE;
         }
     }
 
@@ -800,177 +549,75 @@ cchem_status_t molecule_normalize(molecule_t* mol) {
 cchem_status_t molecule_remove_explicit_h(molecule_t* mol,
                                           const sanitize_options_t* options) {
     if (!mol) return CCHEM_ERROR_INVALID_INPUT;
-
+    if (mol->num_atoms < 2) return CCHEM_OK;
     const sanitize_options_t* opts = options ? options : &SANITIZE_OPTIONS_DEFAULT;
-
-    /* Find hydrogens to remove */
-    bool* remove = (bool*)calloc(mol->num_atoms, sizeof(bool));
+    bool* remove = calloc(mol->num_atoms, sizeof(*remove));
     if (!remove) return CCHEM_ERROR_MEMORY;
 
-    int remove_count = 0;
-
     for (int i = 0; i < mol->num_atoms; i++) {
-        atom_t* atom = &mol->atoms[i];
-
-        if (atom->element != ELEM_H) continue;
-
-        /* Don't remove if it's the only atom */
-        if (mol->num_atoms == 1) continue;
-
-        /* Check if hydrogen should be preserved */
-        bool preserve = false;
-
-        if (!opts->remove_all_h) {
-            /* Preserve H with isotope label */
-            if (atom->isotope > 0) {
-                preserve = true;
-            }
-
-            /* Preserve H involved in stereochemistry */
-            if (atom->num_stereo_neighbors > 0) {
-                preserve = true;
-            }
-
-            /* Check if attached atom has chirality */
-            if (atom->num_neighbors > 0) {
-                int parent_idx = atom->neighbors[0];
-                if (mol->atoms[parent_idx].chirality != CHIRALITY_NONE) {
-                    preserve = true;
-                }
-            }
-        }
-
-        if (!preserve) {
-            remove[i] = true;
-            remove_count++;
-
-            /* Increment implicit H count on parent atom */
-            if (atom->num_neighbors > 0) {
-                int parent_idx = atom->neighbors[0];
-                mol->atoms[parent_idx].implicit_h_count++;
-            }
+        const atom_t* parent = &mol->atoms[i];
+        if (!element_is_heavy(parent->element) || !parent->hydrogen_neighbors) continue;
+        if (!opts->remove_all_h && parent->chirality != CHIRALITY_NONE) continue;
+        /* Leave any excess H as vertices. [MH10] cannot be read back. */
+        int room = MAX_BRACKET_H - parent->implicit_h_count;
+        for (int j = 0; j < parent->num_neighbors && room > 0; j++) {
+            const atom_t* h = &mol->atoms[parent->neighbors[j]];
+            if (h->element != ELEM_H || h->charge || h->num_neighbors != 1) continue;
+            const bond_t* b = &mol->bonds[parent->neighbor_bonds[j]];
+            if (bond_get_order(b) != 1) continue;
+            if (!opts->remove_all_h && (h->isotope || h->atom_class ||
+                bond_is_stereo(b->type) || bond_is_stereo(b->stereo_type))) continue;
+            remove[h->index] = true;
+            room--;
         }
     }
-
-    if (remove_count == 0) {
-        free(remove);
-        return CCHEM_OK;
-    }
-
-    /* Remove the hydrogens by rebuilding molecule */
-    molecule_t* new_mol = molecule_create_with_capacity(
-        mol->num_atoms - remove_count,
-        mol->num_bonds);
-
-    if (!new_mol) {
-        free(remove);
-        return CCHEM_ERROR_MEMORY;
-    }
-
-    /* Map old indices to new */
-    int* index_map = (int*)calloc(mol->num_atoms, sizeof(int));
-    if (!index_map) {
-        free(remove);
-        molecule_free(new_mol);
-        return CCHEM_ERROR_MEMORY;
-    }
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        index_map[i] = -1;
-    }
-
-    /* Copy non-removed atoms */
-    int new_idx = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (!remove[i]) {
-            atom_t copy = mol->atoms[i];
-            copy.num_neighbors = 0;
-            copy.num_stereo_neighbors = 0;
-
-            molecule_add_atom_full(new_mol, &copy);
-            index_map[i] = new_idx++;
-        }
-    }
-
-    /* Copy bonds (only between remaining atoms) */
-    for (int b = 0; b < mol->num_bonds; b++) {
-        int a1 = mol->bonds[b].atom1;
-        int a2 = mol->bonds[b].atom2;
-
-        if (index_map[a1] >= 0 && index_map[a2] >= 0) {
-            molecule_add_bond(new_mol, index_map[a1], index_map[a2],
-                              mol->bonds[b].type);
-        }
-    }
-
-    /* Swap contents */
-    atom_t* old_atoms = mol->atoms;
-    mol->atoms = new_mol->atoms;
-    new_mol->atoms = old_atoms;
-    mol->num_atoms = new_mol->num_atoms;
-    int old_cap = mol->atoms_capacity;
-    mol->atoms_capacity = new_mol->atoms_capacity;
-    new_mol->atoms_capacity = old_cap;
-
-    bond_t* old_bonds = mol->bonds;
-    mol->bonds = new_mol->bonds;
-    new_mol->bonds = old_bonds;
-    mol->num_bonds = new_mol->num_bonds;
-    old_cap = mol->bonds_capacity;
-    mol->bonds_capacity = new_mol->bonds_capacity;
-    new_mol->bonds_capacity = old_cap;
-
-    /* Reset state */
-    if (mol->fragment_ids) {
-        free(mol->fragment_ids);
-        mol->fragment_ids = NULL;
-    }
-    mol->num_fragments = 0;
-    mol->rings_computed = false;
-    mol->is_canonical = false;
-
+    cchem_status_t status = filter_atoms(mol, remove, true);
     free(remove);
-    free(index_map);
-    molecule_free(new_mol);
-
-    return CCHEM_OK;
+    return status;
 }
 
 cchem_status_t molecule_add_explicit_h(molecule_t* mol) {
     if (!mol) return CCHEM_ERROR_INVALID_INPUT;
-
-    /* Calculate implicit hydrogens if not done */
-    molecule_calc_implicit_h(mol);
-
-    /* Count total hydrogens to add */
-    int total_h = 0;
+    int total = 0;
     for (int i = 0; i < mol->num_atoms; i++) {
-        total_h += mol->atoms[i].implicit_h_count;
+        const atom_t* a = &mol->atoms[i];
+        int n = atom_calc_implicit_h(a, mol);
+        if (n > MAX_NEIGHBORS - a->num_neighbors) return CCHEM_ERROR_INVALID_INPUT;
+        total += n;
     }
+    if (!total) return CCHEM_OK;
+    if (total > MAX_ATOMS - mol->num_atoms || total > MAX_BONDS - mol->num_bonds)
+        return CCHEM_ERROR_INVALID_INPUT;
 
-    if (total_h == 0) {
-        return CCHEM_OK;
-    }
-
-    /* Add explicit hydrogens */
+    molecule_t* next = molecule_clone(mol);
+    if (!next) return CCHEM_ERROR_MEMORY;
     for (int i = 0; i < mol->num_atoms; i++) {
-        int h_count = mol->atoms[i].implicit_h_count;
-
-        for (int h = 0; h < h_count; h++) {
-            int h_idx = molecule_add_atom(mol, ELEM_H);
-            if (h_idx < 0) {
+        const atom_t* a = &mol->atoms[i];
+        int n = atom_calc_implicit_h(a, mol);
+        if (!n) continue;
+        /* Bracket H is included in implicit_h_count. Clear both forms
+         * so a subsequent valence pass cannot add the same H again. */
+        if (a->h_count >= 0) next->atoms[i].h_count = 0;
+        next->atoms[i].implicit_h_count = 0;
+        for (int j = 0; j < n; j++) {
+            int h = molecule_add_atom(next, ELEM_H);
+            if (h < 0 || molecule_add_bond(next, i, h, BOND_SINGLE) < 0) {
+                molecule_free(next);
                 return CCHEM_ERROR_MEMORY;
             }
-
-            if (molecule_add_bond(mol, i, h_idx, BOND_SINGLE) < 0) {
-                return CCHEM_ERROR_MEMORY;
-            }
+            atom_t* hydrogen = &next->atoms[h];
+            hydrogen->h_count = 0;
+            hydrogen->stereo_has_previous = true;
+            hydrogen->stereo_neighbors[hydrogen->num_stereo_neighbors++] = i;
+            atom_t* parent = &next->atoms[i];
+            int pos = parent->stereo_has_previous && parent->num_stereo_neighbors ? 1 : 0;
+            for (int k = parent->num_stereo_neighbors; k > pos; k--)
+                parent->stereo_neighbors[k] = parent->stereo_neighbors[k-1];
+            parent->stereo_neighbors[pos] = h;
+            parent->num_stereo_neighbors++;
         }
-
-        mol->atoms[i].implicit_h_count = 0;
     }
-
-    return CCHEM_OK;
+    return replace_graph(mol, next);
 }
 
 cchem_status_t molecule_remove_stereo(molecule_t* mol) {
@@ -1002,6 +649,8 @@ cchem_status_t molecule_remove_isotopes(molecule_t* mol) {
     for (int i = 0; i < mol->num_atoms; i++) {
         mol->atoms[i].isotope = 0;
     }
+    mol->molecular_weight = molecule_calc_weight(mol);
+    mol->is_canonical = false;
 
     return CCHEM_OK;
 }
@@ -1083,7 +732,14 @@ cchem_status_t molecule_sanitize(molecule_t* mol,
     }
 
     /* 6. Handle explicit hydrogens */
-    if (opts->flags & SANITIZE_REMOVE_H) {
+    if (opts->add_explicit_h) {
+        status = molecule_add_explicit_h(mol);
+        if (status != CCHEM_OK) {
+            if (error_buf && error_buf_size > 0)
+                snprintf(error_buf, error_buf_size, "Hydrogen expansion failed");
+            return status;
+        }
+    } else if (opts->flags & SANITIZE_REMOVE_H) {
         status = molecule_remove_explicit_h(mol, opts);
         if (status != CCHEM_OK) {
             if (error_buf && error_buf_size > 0) {

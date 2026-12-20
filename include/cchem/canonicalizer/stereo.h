@@ -80,7 +80,8 @@ bool stereo_is_potential_center(const molecule_t* mol, int atom_idx);
 /* Check if bond could be E/Z stereocenter */
 bool stereo_is_potential_double_bond(const molecule_t* mol, int bond_idx);
 
-/* Determine chirality from neighbor ordering */
+/* Express input tetrahedral chirality in a new neighbor order.
+ * Include -1 for a hydrogen specified inside the center's brackets. */
 chirality_t stereo_calc_chirality(const molecule_t* mol, int center_atom,
                                   const int* neighbors, int num_neighbors);
 

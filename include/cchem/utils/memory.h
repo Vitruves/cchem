@@ -141,11 +141,11 @@ typedef struct mol_soa {
     int count_Br;
     int count_I;
     int count_P;
-    int count_H;
+    int count_H;                  /* H vertices. Add total_implicit_h for the formula. */
     int count_aromatic;
     int count_in_ring;
 
-    /* Bond info for batch descriptors */
+    /* Bond counts in the heavy-atom graph. num_bonds includes H edges. */
     int count_single_bonds;
     int count_double_bonds;
     int count_triple_bonds;

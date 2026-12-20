@@ -249,18 +249,42 @@ TEST(chirality) {
 TEST(invalid_smiles) {
     char error_buf[256];
 
-    /* Unclosed ring */
-    molecule_t* mol = smiles_to_molecule("C1CC", error_buf, sizeof(error_buf));
-    ASSERT_NULL(mol);
+    const char* invalid[] = {
+        "", "C1CC", "C(C", "CXC", "C=", "-C", "C==C", "C1C1", "C11",
+        "C()", "C(.C)", "C.", ".C", "C..C", "C C", "CC(C=)", "C$C",
+        "C=1CCCCC/1", "C/1CCCCC=1", "C#1CCCCC\\1", "C\\1CCCCC#1",
+        "[CH5]", "C(C)(C)(C)(C)C", "[NH4]", "CFC", "C[OH2]C",
+        "C/C=C\\\\\\C", "C/C=C//C", "[NH4][Pt]", "[OH3][Fe]",
+        "C=N(=C)[Co]", "C=N(C)[Si]", "C=O[B]",
+        "[999999999999999C]", "[C+99999999999999]", "[C:]", "[CH99999999999999]",
+        "cc", "c1cccc1", "c1cc1", "c1ccccc1=O", "c1ccccc1=C", "c1c[cH2]ccc1"
+    };
+    for (size_t i = 0; i < sizeof(invalid)/sizeof(*invalid); i++) {
+        error_buf[0] = 0;
+        molecule_t* mol = smiles_to_molecule(invalid[i], error_buf, sizeof(error_buf));
+        if (mol) printf("Accepted invalid input '%s' ", invalid[i]);
+        ASSERT_NULL(mol);
+        ASSERT_TRUE(error_buf[0]);
+    }
+    tests_passed++;
+}
 
-    /* Unclosed branch */
-    mol = smiles_to_molecule("C(C", error_buf, sizeof(error_buf));
-    ASSERT_NULL(mol);
-
-    /* Invalid character */
-    mol = smiles_to_molecule("CXC", error_buf, sizeof(error_buf));
-    ASSERT_NULL(mol);
-
+TEST(valence_and_aromatic_bonds) {
+    char error_buf[256];
+    const char* valid[] = {
+        "C(=O)N", "N(=O)(=O)c1ccccc1", "[NH4+]", "C1CC.C1", " [H]OC ",
+        "C-1CCCCC/1", "C\\1CCCCC-1", "C=1CCCCC=1",
+        "[cH-]1cccc1", "O=c1cccc[nH]1", "C1=c2ccc3cc2=C(C1)CCCCC3",
+        "CC1=c2ccncc2=C(C)C2C1=Nc1ccccc12", "CN=C1CN(O)C(c2ccccc2)=c2cc(Cl)ccc2=N1"
+    };
+    molecule_t* mol = molecule_create();
+    ASSERT_NOT_NULL(mol);
+    for (size_t i = 0; i < sizeof(valid)/sizeof(*valid); i++) {
+        cchem_status_t result = smiles_to_molecule_reuse(mol, valid[i], error_buf, sizeof(error_buf));
+        if (result != CCHEM_OK) printf("Rejected '%s' (%s) ", valid[i], error_buf);
+        ASSERT_EQ(result, CCHEM_OK);
+    }
+    molecule_free(mol);
     tests_passed++;
 }
 
@@ -329,7 +353,7 @@ TEST(stereo_double_bond) {
 
 TEST(halogens) {
     char error_buf[256];
-    molecule_t* mol = smiles_to_molecule("CBrClFI", error_buf, sizeof(error_buf));
+    molecule_t* mol = smiles_to_molecule("C(Br)(Cl)(F)I", error_buf, sizeof(error_buf));
 
     ASSERT_NOT_NULL(mol);
     ASSERT_EQ(mol->num_atoms, 5);
@@ -339,6 +363,41 @@ TEST(halogens) {
     ASSERT_EQ(mol->atoms[4].element, ELEM_I);
 
     molecule_free(mol);
+    tests_passed++;
+}
+
+TEST(escaped_backslash_and_metal_coordination) {
+    char error_buf[256];
+    const char* valid[] = {
+        /* Escaped backslash down-bonds (as in MoleculeNet ClinTox) */
+        "C/C=C\\\\C",
+        "C[C@H](/C=C/[C@H](C1CC1)O)[C@H]2CC[C@@H]\\\\3[C@@]2(CCC/C3=C\\\\C=C/4\\\\C[C@H](C[C@@H](C4=C)O)O)C",
+        /* Coordinate (dative) single bonds to metals */
+        "[NH3][Pt]([NH3])(Cl)Cl",
+        "[OH2][Fe]",
+        "C=O[Fe]",
+        "C=N(C)[Co]",
+        /* Hydroxocobalamin & cyanocobalamin (Vitamin B12) */
+        "Cc1cc2c(cc1C)N3C=N2[Co+]456(N7=C8[C@H](C(C7=CC9=N4C(=C(C1=N5[C@@]([C@@H]2N6C(=C8C)[C@@]([C@H]2CC(=O)N)(CCC(=O)NC[C@H](OP(=O)(O[C@@H]2[C@H](O[C@H]3[C@@H]2O)CO)[O-])C)C)([C@@]([C@@H]1CCC(=O)N)(C)CC(=O)N)C)C)[C@@]([C@@H]9CCC(=O)N)(C)CC(=O)N)(C)C)CCC(=O)N)O",
+        "Cc1cc2c(cc1C)N3C=N2[Co]456(N7=C8[C@H](C(C7=CC9=N4C(=C(C1=N5[C@@]([C@@H]2N6C(=C8C)[C@@]([C@H]2CC(=O)N)(CCC(=O)NC[C@H](OP(=O)(O[C@@H]2[C@H](O[C@H]3[C@@H]2O)CO)O)C)C)([C@@]([C@@H]1CCC(=O)N)(C)CC(=O)N)C)C)[C@@]([C@@H]9CCC(=O)N)(C)CC(=O)N)(C)C)CCC(=O)N)C#N"
+    };
+    for (size_t i = 0; i < sizeof(valid)/sizeof(*valid); i++) {
+        error_buf[0] = 0;
+        molecule_t* mol = smiles_to_molecule(valid[i], error_buf, sizeof(error_buf));
+        if (!mol) printf("Rejected valid input %zu (%s) ", i, error_buf);
+        ASSERT_NOT_NULL(mol);
+        molecule_free(mol);
+    }
+
+    /* Escaped "\\" must canonicalize identically to single "\". */
+    char* single_bs = smiles_canonicalize("C/C=C\\C", NULL, error_buf, sizeof(error_buf));
+    char* double_bs = smiles_canonicalize("C/C=C\\\\C", NULL, error_buf, sizeof(error_buf));
+    ASSERT_NOT_NULL(single_bs);
+    ASSERT_NOT_NULL(double_bs);
+    ASSERT_EQ(strcmp(single_bs, double_bs), 0);
+    free(single_bs);
+    free(double_bs);
+
     tests_passed++;
 }
 
@@ -360,11 +419,13 @@ int main(void) {
     RUN_TEST(explicit_hydrogen);
     RUN_TEST(chirality);
     RUN_TEST(invalid_smiles);
+    RUN_TEST(valence_and_aromatic_bonds);
     RUN_TEST(ethanol);
     RUN_TEST(acetic_acid);
     RUN_TEST(multiple_rings);
     RUN_TEST(stereo_double_bond);
     RUN_TEST(halogens);
+    RUN_TEST(escaped_backslash_and_metal_coordination);
 
     printf("\n");
     printf("Tests passed: %d\n", tests_passed);

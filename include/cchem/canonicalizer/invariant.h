@@ -23,6 +23,14 @@ typedef struct {
     bool aromatic;              /* Is aromatic */
 } invariant_components_t;
 
+/* Circular fingerprint of a parsed molecule. One identifier per heavy
+ * atom per radius from zero through radius, in radius-major order. Pass
+ * NULL for ids to query the required count. Returns that count on success
+ * or a negative cchem_status_t. Treat ids as a multiset, not a vector. */
+#define CCHEM_MAX_FP_RADIUS 8
+int molecule_circular_fingerprint(const molecule_t* mol, int radius,
+                                  uint64_t* ids, size_t capacity);
+
 /* Calculate initial invariants for all atoms */
 cchem_status_t invariant_calc_initial(molecule_t* mol);
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(cchem VERSION 1.0.0 LANGUAGES C)
+project(cchem VERSION 2.0.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -77,8 +77,7 @@ if(MSVC)
             /Oi           # Enable intrinsic functions
             /Ot           # Favor fast code
             /GL           # Whole program optimization
-            /fp:fast      # Fast floating point
-            /GS-          # Disable buffer security check for speed
+            /fp:precise   # Preserve finite-value checks and descriptor precision
         )
         add_link_options(/LTCG)  # Link-time code generation
 
@@ -117,7 +116,6 @@ elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
         # Release/default build: aggressive optimizations
         add_compile_options(
             -O3                    # Aggressive optimization
-            -ffast-math            # Fast floating point (safe for descriptors)
             -fno-strict-aliasing   # Allow type punning patterns
             -funroll-loops         # Unroll small loops
             -ftree-vectorize       # Enable vectorization
@@ -180,7 +178,7 @@ elseif(CMAKE_C_COMPILER_ID STREQUAL "Intel" OR CMAKE_C_COMPILER_ID STREQUAL "Int
             -O3
             -xHost              # Optimize for host CPU
             -ipo                # Interprocedural optimization
-            -fp-model=fast
+            -fp-model=precise
             -qopt-zmm-usage=high
         )
     endif()
@@ -269,18 +267,18 @@ include(FetchContent)
 FetchContent_Declare(
     carquet
     GIT_REPOSITORY https://github.com/Vitruves/carquet.git
-    GIT_TAG        main
-    GIT_SHALLOW    TRUE
+    # Unreleased main (2026-12-16), including bounded reader page retention.
+    GIT_TAG        de33c85c320ccff1b9a90d4fb2af33a4f6d87513
 )
 
 # Configure carquet build options (disable tests/examples/benchmarks)
+set(CARQUET_BUILD_CLI OFF CACHE BOOL "" FORCE)
 set(CARQUET_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(CARQUET_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(CARQUET_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 
 message(STATUS "Fetching carquet from GitHub...")
 FetchContent_MakeAvailable(carquet)
-set(HAVE_CARQUET TRUE)
 message(STATUS "carquet available for Parquet support")
 
 # Include directories
@@ -294,10 +292,10 @@ endif()
 if(WITH_CAIRO AND CAIRO_LIBRARY_DIRS)
     link_directories(${CAIRO_LIBRARY_DIRS})
 endif()
-include_directories(${carquet_SOURCE_DIR}/include)
 
 # Library sources
 set(CCHEM_SOURCES
+    src/cchem_api.c
     src/canonicalizer/atom.c
     src/canonicalizer/bond.c
     src/canonicalizer/molecule.c
@@ -307,15 +305,22 @@ set(CCHEM_SOURCES
     src/canonicalizer/canon.c
     src/canonicalizer/smiles_writer.c
     src/canonicalizer/ring_finder.c
+    src/canonicalizer/aromaticity.c
     src/canonicalizer/stereo.c
     src/canonicalizer/sanitize.c
     src/utils/memory.c
     src/utils/threading.c
     src/utils/csv.c
+    src/utils/output.c
     src/utils/progress.c
-    $<$<BOOL:${HAVE_CARQUET}>:src/utils/parquet.c>
     src/splitter/splitter.c
     src/descriptors/registry.c
+    src/descriptors/chemistry.c
+    src/descriptors/properties.c
+    src/descriptors/stereocenters.c
+    src/descriptors/distances.c
+    src/descriptors/charges.c
+    src/descriptors/qsar.c
     src/descriptors/counts.c
     src/descriptors/logp.c
     src/descriptors/ratios.c
@@ -334,10 +339,40 @@ set(CCHEM_SOURCES
     src/descriptors/functional.c
     src/descriptors/pharmacophore.c
     src/descriptors/mqn.c
+    src/descriptors/mlfer.c
+    src/descriptors/pharm2d.c
+    src/descriptors/wavefp.c
+    src/descriptors/autocorr2d_fp.c
+    src/descriptors/fast_linalg.c
+    src/descriptors/medchem.c
+    src/descriptors/general_ext.c
+    src/descriptors/adme_ext.c
+    src/descriptors/physchem_graph.c
+    src/descriptors/pi_response.c
+    src/descriptors/noncovalent.c
+    src/descriptors/qsar_classic.c
+    src/descriptors/qsar_classic2.c
+    src/descriptors/qsar_simd.c
+    src/descriptors/qsar_orig.c
+    src/descriptors/qsar_bitopic.c
+    src/descriptors/qsar_tensor.c
+    src/descriptors/qsar_physics.c
+    src/descriptors/qsar_infogeo.c
+    src/descriptors/qsar_binding.c
+    src/descriptors/qsar_topo_fields.c
+    src/descriptors/qsar_frontier.c
+    src/descriptors/qsar_context.c
+    src/descriptors/qsar_frontier2.c
+    src/descriptors/qsar_chemphys.c
+    src/descriptors/rdkit_classic.c
+    src/descriptors/rdkit_fragments.c
+    src/descriptors/qsar_bitgraph.c
+    src/descriptors/qed.c
     src/descriptors/estate.c
     src/descriptors/vsa.c
     src/descriptors/chi.c
     src/descriptors/atompairs.c
+    src/descriptors/spectrum.c
     src/descriptors/bcut.c
     src/descriptors/zagreb.c
     src/descriptors/infocontent.c
@@ -346,7 +381,6 @@ set(CCHEM_SOURCES
     src/descriptors/eta.c
     src/descriptors/ringcomplexity.c
     src/descriptors/cpsa.c
-    src/descriptors/bcut_ext.c
     src/descriptors/moments.c
     src/descriptors/aromatic.c
     src/descriptors/atompairs_ext.c
@@ -388,10 +422,6 @@ endif()
 if(CAIRO_LIBRARY_DIRS)
     target_link_directories(cchem_lib PRIVATE ${CAIRO_LIBRARY_DIRS})
 endif()
-if(HAVE_CARQUET)
-    target_link_libraries(cchem_lib PRIVATE carquet)
-    target_compile_definitions(cchem_lib PRIVATE HAVE_PARQUET=1)
-endif()
 
 # Helper variable for test libraries (m on Unix, nothing on Windows)
 if(WIN32)
@@ -403,13 +433,18 @@ endif()
 # Main executable
 add_executable(cchem
     src/main.c
+    src/commands/cli_style.c
+    src/commands/table.c
     src/commands/cmd_canonicalize.c
     src/commands/cmd_validate.c
     src/commands/cmd_compute.c
     $<$<BOOL:${WITH_CAIRO}>:src/commands/cmd_depict.c>
     src/commands/cmd_split.c
+    src/commands/cmd_mol.c
+    src/commands/cmd_fp.c
+    src/commands/cmd_completions.c
 )
-target_link_libraries(cchem PRIVATE cchem_lib ${THREADS_LIBRARIES})
+target_link_libraries(cchem PRIVATE cchem_lib carquet ${THREADS_LIBRARIES})
 if(HAVE_JPEG)
     target_link_libraries(cchem PRIVATE ${JPEG_LIBRARIES})
 endif()
@@ -424,13 +459,18 @@ endif()
 if(WIN32 AND GETOPT_LIBRARIES)
     target_link_libraries(cchem PRIVATE ${GETOPT_LIBRARIES})
 endif()
-if(HAVE_CARQUET)
-    target_compile_definitions(cchem PRIVATE HAVE_PARQUET=1)
-    target_link_libraries(cchem PRIVATE carquet)
-endif()
 
 # Tests
 enable_testing()
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME test_compute COMMAND ${Python3_EXECUTABLE}
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_compute.py $<TARGET_FILE:cchem>)
+    add_test(NAME test_split COMMAND ${Python3_EXECUTABLE}
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_split.py $<TARGET_FILE:cchem>)
+    add_test(NAME test_cli COMMAND ${Python3_EXECUTABLE}
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.py $<TARGET_FILE:cchem>)
+endif()
 
 add_executable(test_lexer tests/test_lexer.c)
 target_link_libraries(test_lexer PRIVATE cchem_lib ${MATH_LIBRARY})
@@ -463,6 +503,106 @@ add_executable(test_descriptors tests/test_descriptors.c)
 target_link_libraries(test_descriptors PRIVATE cchem_lib ${MATH_LIBRARY})
 add_test(NAME test_descriptors COMMAND test_descriptors)
 
+add_executable(test_qsar tests/test_qsar.c)
+target_link_libraries(test_qsar PRIVATE cchem_lib ${MATH_LIBRARY} ${THREADS_LIBRARIES})
+add_test(NAME test_qsar COMMAND test_qsar)
+
+add_executable(test_mlfer tests/test_mlfer.c)
+target_link_libraries(test_mlfer PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_mlfer COMMAND test_mlfer)
+
+add_executable(test_fingerprints tests/test_fingerprints.c)
+target_link_libraries(test_fingerprints PRIVATE cchem_lib ${MATH_LIBRARY} ${THREADS_LIBRARIES})
+add_test(NAME test_fingerprints COMMAND test_fingerprints)
+
+add_executable(test_medchem tests/test_medchem.c)
+target_link_libraries(test_medchem PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_medchem COMMAND test_medchem)
+
+add_executable(test_general_ext tests/test_general_ext.c)
+target_link_libraries(test_general_ext PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_general_ext COMMAND test_general_ext)
+
+add_executable(test_adme_ext tests/test_adme_ext.c)
+target_link_libraries(test_adme_ext PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_adme_ext COMMAND test_adme_ext)
+
+add_executable(test_physchem_graph tests/test_physchem_graph.c)
+target_link_libraries(test_physchem_graph PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_physchem_graph COMMAND test_physchem_graph)
+
+add_executable(test_noncovalent tests/test_noncovalent.c)
+target_link_libraries(test_noncovalent PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_noncovalent COMMAND test_noncovalent)
+
+add_executable(test_qsar_classic tests/test_qsar_classic.c)
+target_link_libraries(test_qsar_classic PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_classic COMMAND test_qsar_classic)
+
+add_executable(test_qsar_classic2 tests/test_qsar_classic2.c)
+target_link_libraries(test_qsar_classic2 PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_classic2 COMMAND test_qsar_classic2)
+
+add_executable(test_qsar_simd tests/test_qsar_simd.c)
+target_link_libraries(test_qsar_simd PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_simd COMMAND test_qsar_simd)
+
+add_executable(test_qsar_orig tests/test_qsar_orig.c)
+target_link_libraries(test_qsar_orig PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_orig COMMAND test_qsar_orig)
+
+add_executable(test_qsar_bitopic tests/test_qsar_bitopic.c)
+target_link_libraries(test_qsar_bitopic PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_bitopic COMMAND test_qsar_bitopic)
+
+add_executable(test_qsar_tensor tests/test_qsar_tensor.c)
+target_link_libraries(test_qsar_tensor PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_tensor COMMAND test_qsar_tensor)
+
+add_executable(test_qsar_physics tests/test_qsar_physics.c)
+target_link_libraries(test_qsar_physics PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_physics COMMAND test_qsar_physics)
+
+add_executable(test_qsar_infogeo tests/test_qsar_infogeo.c)
+target_link_libraries(test_qsar_infogeo PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_infogeo COMMAND test_qsar_infogeo)
+
+add_executable(test_qsar_binding tests/test_qsar_binding.c)
+target_link_libraries(test_qsar_binding PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_binding COMMAND test_qsar_binding)
+
+add_executable(test_qsar_topo_fields tests/test_qsar_topo_fields.c)
+target_link_libraries(test_qsar_topo_fields PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_topo_fields COMMAND test_qsar_topo_fields)
+
+add_executable(test_qsar_frontier tests/test_qsar_frontier.c)
+target_link_libraries(test_qsar_frontier PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_frontier COMMAND test_qsar_frontier)
+
+add_executable(test_qsar_frontier2 tests/test_qsar_frontier2.c)
+target_link_libraries(test_qsar_frontier2 PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_frontier2 COMMAND test_qsar_frontier2)
+
+add_executable(test_qsar_chemphys tests/test_qsar_chemphys.c)
+target_link_libraries(test_qsar_chemphys PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_chemphys COMMAND test_qsar_chemphys)
+
+add_executable(test_qsar_context tests/test_qsar_context.c)
+target_link_libraries(test_qsar_context PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_context COMMAND test_qsar_context)
+
+add_executable(test_pi_response tests/test_pi_response.c)
+target_link_libraries(test_pi_response PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_pi_response COMMAND test_pi_response)
+
+add_executable(test_rdkit_classic tests/test_rdkit_classic.c)
+target_link_libraries(test_rdkit_classic PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_rdkit_classic COMMAND test_rdkit_classic)
+
+add_executable(test_qsar_bitgraph tests/test_qsar_bitgraph.c)
+target_link_libraries(test_qsar_bitgraph PRIVATE cchem_lib ${MATH_LIBRARY})
+add_test(NAME test_qsar_bitgraph COMMAND test_qsar_bitgraph)
+
 add_executable(test_descriptors_extended tests/test_descriptors_extended.c)
 target_link_libraries(test_descriptors_extended PRIVATE cchem_lib ${MATH_LIBRARY})
 add_test(NAME test_descriptors_extended COMMAND test_descriptors_extended)
@@ -471,41 +611,17 @@ if(WITH_CAIRO)
     add_executable(test_mmff94 tests/test_mmff94.c)
     target_link_libraries(test_mmff94 PRIVATE cchem_lib ${MATH_LIBRARY})
     add_test(NAME test_mmff94 COMMAND test_mmff94)
+
+    add_executable(test_depictor tests/test_depictor.c)
+    target_link_libraries(test_depictor PRIVATE cchem_lib ${MATH_LIBRARY})
+    add_test(NAME test_depictor COMMAND test_depictor)
 endif()
 
 add_executable(test_sanitize tests/test_sanitize.c)
 target_link_libraries(test_sanitize PRIVATE cchem_lib ${MATH_LIBRARY})
 add_test(NAME test_sanitize COMMAND test_sanitize)
 
-# LogD 7.4 development test
-#add_executable(logd74_test temp/logd74.c)
-#target_link_libraries(logd74_test PRIVATE cchem_lib m)
-
-# LogD 7.4 verification test
-#add_executable(verify_logd74 temp/verify_logd74.c)
-#target_link_libraries(verify_logd74 PRIVATE cchem_lib m)
-
-# LogP neural network training
-#add_executable(logp_nn temp/logp_nn.c)
-#target_link_libraries(logp_nn PRIVATE cchem_lib m)
-
-# LogP verification test
-#add_executable(verify_logp temp/verify_logp.c)
-#target_link_libraries(verify_logp PRIVATE cchem_lib m)
-
-# Benchmarks (optional)
-option(BUILD_BENCHMARKS "Build performance benchmarks" OFF)
-option(WITH_RDKIT "Build benchmarks with RDKit support" OFF)
-option(WITH_OPENBABEL "Build benchmarks with OpenBabel support" OFF)
-
-if(BUILD_BENCHMARKS)
-    # Enable C++ for the benchmark
-    enable_language(CXX)
-    set(CMAKE_CXX_STANDARD 17)
-    set(CMAKE_CXX_STANDARD_REQUIRED ON)
-    add_subdirectory(benchmarks)
-endif()
-
 # Install
 install(TARGETS cchem RUNTIME DESTINATION bin)
+install(FILES LICENSE pycchem/LICENSE-RDKit.txt pycchem/LICENSE-Mordred.txt pycchem/LICENSE-xxHash.txt DESTINATION share/licenses/cchem)
 install(DIRECTORY include/cchem DESTINATION include)

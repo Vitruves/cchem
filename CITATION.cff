@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use cchem or pycchem in your research, please cite it using these metadata."
+title: "cchem: a high-performance cheminformatics engine in plain C11"
+abstract: >-
+  cchem is a pure C11 cheminformatics library and command-line tool with Python
+  bindings (pycchem), providing SMILES canonicalization and sanitization, 4,022
+  molecular descriptors, five molecular fingerprints, 2D/3D depiction with MMFF94
+  geometry optimization, scaffold dataset splitting, Apache Parquet I/O, and
+  hand-written SIMD vector kernels.
+type: software
+authors:
+  - given-names: "Johan H. G."
+    family-names: "Natter"
+    email: johan.natter@gmail.com
+    orcid: "https://orcid.org/0000-0002-1479-3692"
+repository-code: "https://github.com/Vitruves/cchem"
+url: "https://vitruves.github.io/cchem/"
+license: Apache-2.0
+version: 2.0.0
+date-released: "2026-12-20"
+keywords:
+  - cheminformatics
+  - molecular-descriptors
+  - smiles
+  - qsar
+  - fingerprints
+  - drug-discovery
+  - c11
+  - simd

@@ -7,6 +7,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "cchem/canonicalizer/parser.h"
+#include "cchem/canonicalizer/sanitize.h"
 
 cchem_status_t parser_init(parser_t* parser) {
     if (!parser) return CCHEM_ERROR_INVALID_INPUT;
@@ -48,6 +49,13 @@ static void parser_set_error(parser_t* parser, const char* msg, int position) {
 
 /* Process atom token and add to molecule */
 static cchem_status_t parser_process_atom(parser_t* parser, const token_t* token) {
+    if (parser->mol->num_atoms >= MAX_ATOMS ||
+        (parser->current_atom >= 0 &&
+         (parser->mol->num_bonds >= MAX_BONDS ||
+          parser->mol->atoms[parser->current_atom].num_neighbors >= MAX_NEIGHBORS))) {
+        parser_set_error(parser, "Molecule exceeds supported graph limits", token->position);
+        return CCHEM_ERROR_INVALID_SMILES;
+    }
     atom_t atom;
     atom_init(&atom, token->data.atom.element);
 
@@ -55,6 +63,7 @@ static cchem_status_t parser_process_atom(parser_t* parser, const token_t* token
     atom.charge = token->data.atom.charge;
     atom.h_count = token->data.atom.h_count;
     atom.aromatic = token->data.atom.aromatic;
+    atom.stereo_has_previous = parser->current_atom >= 0;
     atom.chirality = token->data.atom.chirality;
     atom.chirality_class = token->data.atom.chirality_class;
     atom.atom_class = token->data.atom.atom_class;
@@ -145,6 +154,24 @@ static cchem_status_t parser_process_ring_closure(parser_t* parser, const token_
     if (parser->ring_open[ring_num]) {
         /* Close the ring */
         int other_atom = parser->ring_closures[ring_num].atom_idx;
+
+        if (parser->current_atom == other_atom ||
+            molecule_get_bond_index(parser->mol, parser->current_atom, other_atom) >= 0) {
+            parser_set_error(parser, "Self or duplicate ring bond", token->position);
+            return CCHEM_ERROR_RING_CLOSURE;
+        }
+        if (curr_atom->num_neighbors >= MAX_NEIGHBORS ||
+            parser->mol->atoms[other_atom].num_neighbors >= MAX_NEIGHBORS ||
+            parser->mol->num_bonds >= MAX_BONDS) {
+            parser_set_error(parser, "Ring exceeds supported graph limits", token->position);
+            return CCHEM_ERROR_RING_CLOSURE;
+        }
+        bond_type_t opening = parser->ring_closures[ring_num].bond_type;
+        if (parser->has_pending_bond && parser->ring_closures[ring_num].has_bond &&
+            bond_base_type(opening) != bond_base_type(parser->pending_bond)) {
+            parser_set_error(parser, "Inconsistent ring bond types", token->position);
+            return CCHEM_ERROR_RING_CLOSURE;
+        }
 
         /* Determine bond type */
         bond_type_t bond_type = BOND_SINGLE;
@@ -246,6 +273,7 @@ static cchem_status_t parser_process_ring_closure(parser_t* parser, const token_
         /* Open new ring */
         parser->ring_open[ring_num] = true;
         parser->ring_closures[ring_num].atom_idx = parser->current_atom;
+        parser->ring_closures[ring_num].stereo_type = BOND_NONE;
 
         /* For chiral atoms, record where this ring opening should be inserted
          * in stereo_neighbors. The ring number appears in SMILES order here,
@@ -278,22 +306,16 @@ static cchem_status_t parser_process_ring_closure(parser_t* parser, const token_
 
 /* Process bond token */
 static cchem_status_t parser_process_bond(parser_t* parser, const token_t* token) {
-    bond_type_t bond_type;
-
-    switch (token->type) {
-        case TOKEN_BOND_SINGLE:   bond_type = BOND_SINGLE; break;
-        case TOKEN_BOND_DOUBLE:   bond_type = BOND_DOUBLE; break;
-        case TOKEN_BOND_TRIPLE:   bond_type = BOND_TRIPLE; break;
-        case TOKEN_BOND_QUAD:     bond_type = BOND_TRIPLE; break;  /* Treat as triple */
-        case TOKEN_BOND_AROMATIC: bond_type = BOND_AROMATIC; break;
-        case TOKEN_BOND_UP:       bond_type = BOND_UP; break;
-        case TOKEN_BOND_DOWN:     bond_type = BOND_DOWN; break;
-        default:
-            parser_set_error(parser, "Invalid bond type", token->position);
-            return CCHEM_ERROR_PARSE;
+    if (parser->current_atom < 0 || parser->has_pending_bond) {
+        parser_set_error(parser, "Misplaced bond", token->position);
+        return CCHEM_ERROR_PARSE;
+    }
+    if (token->type == TOKEN_BOND_QUAD) {
+        parser_set_error(parser, "Unsupported quadruple bond", token->position);
+        return CCHEM_ERROR_NOT_IMPLEMENTED;
     }
 
-    parser->pending_bond = bond_type;
+    parser->pending_bond = token->data.bond_type;
     parser->has_pending_bond = true;
 
     return CCHEM_OK;
@@ -301,6 +323,10 @@ static cchem_status_t parser_process_bond(parser_t* parser, const token_t* token
 
 /* Process branch open */
 static cchem_status_t parser_process_branch_open(parser_t* parser, const token_t* token) {
+    if (parser->current_atom < 0 || parser->has_pending_bond) {
+        parser_set_error(parser, "Misplaced branch", token->position);
+        return CCHEM_ERROR_PARSE;
+    }
     if (parser->branch_depth >= MAX_ATOMS) {
         parser_set_error(parser, "Branch depth too deep", token->position);
         return CCHEM_ERROR_PARSE;
@@ -317,15 +343,22 @@ static cchem_status_t parser_process_branch_close(parser_t* parser, const token_
         return CCHEM_ERROR_PARSE;
     }
 
+    if (parser->has_pending_bond || parser->current_atom < 0 ||
+        parser->current_atom == parser->branch_stack[parser->branch_depth - 1]) {
+        parser_set_error(parser, "Empty or incomplete branch", token->position);
+        return CCHEM_ERROR_PARSE;
+    }
     parser->current_atom = parser->branch_stack[--parser->branch_depth];
-    parser->has_pending_bond = false;  /* Clear any pending bond after branch */
 
     return CCHEM_OK;
 }
 
 /* Process dot (disconnection) */
 static cchem_status_t parser_process_dot(parser_t* parser, const token_t* token) {
-    (void)token;
+    if (parser->current_atom < 0 || parser->has_pending_bond) {
+        parser_set_error(parser, "Misplaced fragment separator", token->position);
+        return CCHEM_ERROR_PARSE;
+    }
     parser->current_atom = -1;  /* Next atom starts new fragment */
     parser->has_pending_bond = false;
     return CCHEM_OK;
@@ -356,6 +389,7 @@ cchem_status_t parser_parse_into(parser_t* parser, const char* smiles, molecule_
 
     /* Store original SMILES */
     mol->original_smiles = strdup(smiles);
+    if (!mol->original_smiles) return CCHEM_ERROR_MEMORY;
 
     /* Initialize lexer */
     cchem_status_t status = lexer_init(&parser->lexer, smiles);
@@ -366,6 +400,7 @@ cchem_status_t parser_parse_into(parser_t* parser, const char* smiles, molecule_
 
     /* Parse tokens */
     token_t token;
+    bool branch_start = false;
     while (true) {
         status = lexer_next_token(&parser->lexer, &token);
         if (status != CCHEM_OK) {
@@ -377,6 +412,12 @@ cchem_status_t parser_parse_into(parser_t* parser, const char* smiles, molecule_
             break;
         }
 
+        if (branch_start && (token.type == TOKEN_BRANCH_OPEN ||
+            token.type == TOKEN_RING_CLOSURE || token.type == TOKEN_DOT)) {
+            parser_set_error(parser, "Expected atom or bond in branch", token.position);
+            return CCHEM_ERROR_PARSE;
+        }
+        branch_start = token.type == TOKEN_BRANCH_OPEN;
         switch (token.type) {
             case TOKEN_ATOM_ORGANIC:
             case TOKEN_ATOM_BRACKET:
@@ -424,6 +465,11 @@ cchem_status_t parser_parse_into(parser_t* parser, const char* smiles, molecule_
         }
     }
 
+    if (parser->has_pending_bond || parser->current_atom < 0) {
+        parser_set_error(parser, "Expected atom at end of SMILES", token.position);
+        return CCHEM_ERROR_INVALID_SMILES;
+    }
+
     /* Check for unclosed rings */
     for (int i = 0; i < 100; i++) {
         if (parser->ring_open[i]) {
@@ -444,9 +490,7 @@ cchem_status_t parser_parse_into(parser_t* parser, const char* smiles, molecule_
     molecule_calc_implicit_h(mol);
 
     /* Find fragments */
-    molecule_find_fragments(mol);
-
-    return CCHEM_OK;
+    return molecule_find_fragments(mol);
 }
 
 const char* parser_get_error(const parser_t* parser) {
@@ -457,6 +501,34 @@ const char* parser_get_error(const parser_t* parser) {
 int parser_get_error_position(const parser_t* parser) {
     if (!parser) return -1;
     return parser->error_position;
+}
+
+/* Keep allocating and reusable parses chemically identical. */
+static cchem_status_t finish_molecule(molecule_t* mol, char* error_buf, size_t error_buf_size) {
+    const char* message = "Could not normalize molecule";
+    cchem_status_t status = molecule_normalize(mol);
+    if (status == CCHEM_OK) {
+        message = "Could not determine ring membership";
+        status = molecule_find_rings(mol);
+    }
+    if (status == CCHEM_OK) {
+        message = "Aromatic atom outside a ring";
+        for (int i = 0; i < mol->num_atoms; i++)
+            if (mol->atoms[i].aromatic && !mol->atoms[i].ring_count)
+                status = CCHEM_ERROR_INVALID_SMILES;
+    }
+    if (status == CCHEM_OK) {
+        message = "Could not assign aromatic bonds";
+        status = molecule_perceive_aromaticity(mol);
+    }
+    if (status == CCHEM_OK) {
+        molecule_calc_implicit_h(mol);
+        message = "Invalid atom valence or connectivity";
+        status = molecule_validate(mol);
+    }
+    if (status != CCHEM_OK && error_buf && error_buf_size)
+        snprintf(error_buf, error_buf_size, "%s", message);
+    return status;
 }
 
 /* Convenience function */
@@ -487,13 +559,9 @@ molecule_t* smiles_to_molecule(const char* smiles, char* error_buf, size_t error
         return NULL;
     }
 
-    /* Find rings and set ring_count for atoms */
-    if (mol && mol->num_atoms > 0) {
-        molecule_find_rings(mol);
-        /* Perceive aromaticity (converts Kekule to aromatic) */
-        molecule_perceive_aromaticity(mol);
-        /* Recalculate implicit H after aromaticity - pi_electrons affects the calculation */
-        molecule_calc_implicit_h(mol);
+    if (finish_molecule(mol, error_buf, error_buf_size) != CCHEM_OK) {
+        molecule_free(mol);
+        return NULL;
     }
 
     return mol;
@@ -539,13 +607,5 @@ cchem_status_t smiles_to_molecule_reuse(molecule_t* mol, const char* smiles,
         return status;
     }
 
-    /* Find rings and perceive aromaticity */
-    if (mol->num_atoms > 0) {
-        molecule_find_rings(mol);
-        molecule_perceive_aromaticity(mol);
-        /* Recalculate implicit H after aromaticity - pi_electrons affects the calculation */
-        molecule_calc_implicit_h(mol);
-    }
-
-    return CCHEM_OK;
+    return finish_molecule(mol, error_buf, error_buf_size);
 }

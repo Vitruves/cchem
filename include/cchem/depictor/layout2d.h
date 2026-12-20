@@ -161,6 +161,14 @@ void layout_get_ring_order(const ring_t* ring, const molecule_t* mol,
 int layout_place_ring_systems(layout_context_t* ctx);
 
 /**
+ * Place ring systems belonging to a single connected component
+ * @param ctx Layout context
+ * @param in_comp Boolean mask of atoms belonging to this component (NULL = all)
+ * @return 0 on success, -1 on error
+ */
+int layout_place_ring_systems_component(layout_context_t* ctx, const bool* in_comp);
+
+/**
  * Place a ring as a regular polygon
  * @param ctx Layout context
  * @param ring Ring to place
@@ -208,6 +216,19 @@ bool layout_place_substituent_ring(layout_context_t* ctx, const ring_t* ring,
  * @return 0 on success, -1 on error
  */
 int layout_place_chains(layout_context_t* ctx);
+
+/**
+ * Place chain (non-ring) atoms belonging to a single connected component
+ * @param ctx Layout context
+ * @param in_comp Boolean mask of atoms belonging to this component (NULL = all)
+ * @return 0 on success, -1 on error
+ */
+int layout_place_chains_component(layout_context_t* ctx, const bool* in_comp);
+
+/**
+ * Check if an acyclic atom has linear (sp) geometry (triple bond or cumulene)
+ */
+bool layout_is_linear_sp_atom(const molecule_t* mol, int atom_idx);
 
 /**
  * Trace a chain from a starting atom to find if it connects to a ring
@@ -284,5 +305,11 @@ bool layout_find_collision_free_angle(const layout_context_t* ctx,
  * @return Number of iterations performed
  */
 int layout_force_directed_refine(layout_context_t* ctx, int iterations);
+
+/**
+ * Assign 2D tetrahedral wedge/dash stereo bonds matching SMILES chirality
+ * in Cairo screen coordinates (X right, Y down, Z toward viewer).
+ */
+void layout_assign_stereo_bonds(molecule_t* mol, const mol_coords_t* coords);
 
 #endif /* CCHEM_DEPICTOR_LAYOUT2D_H */

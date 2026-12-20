@@ -10,182 +10,8 @@
 #include <ctype.h>
 #include "cchem/canonicalizer/smiles_writer.h"
 #include "cchem/canonicalizer/stereo.h"
-
-/* Forward declarations for ring_info access */
-static bool is_ring_opening_target(const smiles_writer_t* writer, int atom_idx, int neighbor);
-
-/*
- * Compute canonical chirality using ring_info for correct neighbor ordering.
- *
- * The SMILES output order for neighbors of a stereocenter is:
- * 1. from_atom (implicit, the atom we came from in DFS)
- * 2. H (if implicit, written in bracket)
- * 3. Ring openings (to unvisited atoms that are ring_info.atom_to where we're atom_from) - sorted by rank
- * 4. Ring closings (to visited atoms that are ring_info.atom_from where we're atom_to) - sorted by rank
- * 5. Branches/chain (to unvisited atoms that are NOT ring opening targets) - sorted by rank
- */
-static chirality_t compute_canonical_chirality(const smiles_writer_t* writer, int atom_idx, int from_atom) {
-    const molecule_t* mol = writer->mol;
-    const atom_t* atom = molecule_get_atom_const(mol, atom_idx);
-    if (!atom || atom->chirality == CHIRALITY_NONE) return CHIRALITY_NONE;
-
-    /* Build original neighbor order from parsing */
-    int orig_neighbors[4];
-    int num_orig = 0;
-
-    /* Determine if original SMILES had a from-atom */
-    bool had_from_atom = false;
-    if (atom->num_stereo_neighbors > 0) {
-        had_from_atom = (from_atom >= 0) || (atom->stereo_neighbors[0] < atom->index);
-    }
-
-    if (atom->implicit_h_count > 0 && atom->num_stereo_neighbors > 0) {
-        if (had_from_atom) {
-            orig_neighbors[num_orig++] = atom->stereo_neighbors[0];
-            orig_neighbors[num_orig++] = -1;  /* H at position 1 */
-            for (int i = 1; i < atom->num_stereo_neighbors && num_orig < 4; i++) {
-                orig_neighbors[num_orig++] = atom->stereo_neighbors[i];
-            }
-        } else {
-            orig_neighbors[num_orig++] = -1;  /* H first */
-            for (int i = 0; i < atom->num_stereo_neighbors && num_orig < 4; i++) {
-                orig_neighbors[num_orig++] = atom->stereo_neighbors[i];
-            }
-        }
-    } else {
-        for (int i = 0; i < atom->num_stereo_neighbors && num_orig < 4; i++) {
-            orig_neighbors[num_orig++] = atom->stereo_neighbors[i];
-        }
-    }
-
-    /* Build canonical neighbor order using ring_info */
-    int canon_neighbors[4];
-    int num_canon = 0;
-
-    /* 1. From-atom first */
-    if (from_atom >= 0) {
-        canon_neighbors[num_canon++] = from_atom;
-    }
-
-    /* 2. H second (if implicit) */
-    if (atom->implicit_h_count > 0) {
-        canon_neighbors[num_canon++] = -1;
-    }
-
-    /* Collect remaining neighbors into categories */
-    int ring_openings[4];   /* Unvisited atoms where we're atom_from in ring_info */
-    int num_ring_open = 0;
-    int ring_closings[4];   /* Visited atoms */
-    int num_ring_close = 0;
-    int branches[4];        /* Unvisited atoms that are NOT ring opening targets */
-    int num_branches = 0;
-
-    /*
-     * IMPORTANT: Ring openings must be collected in ring_info order, NOT atom->neighbors order.
-     * This is because write_ring_openings writes them in ring_info order, and we need
-     * to match that exact order for stereo calculation.
-     */
-    for (int r = 0; r < writer->num_ring_info; r++) {
-        if (writer->ring_info[r].atom_from == atom_idx) {
-            int neighbor = writer->ring_info[r].atom_to;
-            if (neighbor != from_atom && !writer->visited[neighbor]) {
-                ring_openings[num_ring_open++] = neighbor;
-            }
-        }
-    }
-
-    /* Collect ring closings (visited neighbors) and branches (unvisited non-ring-opening) */
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        int neighbor = atom->neighbors[i];
-        if (neighbor == from_atom) continue;
-
-        if (writer->visited[neighbor]) {
-            /* Visited = ring closing */
-            ring_closings[num_ring_close++] = neighbor;
-        } else {
-            /* Unvisited - check if it's a ring opening target (already collected above) */
-            if (!is_ring_opening_target(writer, atom_idx, neighbor)) {
-                branches[num_branches++] = neighbor;
-            }
-        }
-    }
-
-    /* Sort ring closings and branches by canonical rank.
-     * Ring openings are NOT sorted - they stay in ring_info order to match SMILES output. */
-    for (int i = 0; i < num_ring_close - 1; i++) {
-        for (int j = i + 1; j < num_ring_close; j++) {
-            if (mol->atoms[ring_closings[i]].canon_rank > mol->atoms[ring_closings[j]].canon_rank) {
-                int tmp = ring_closings[i];
-                ring_closings[i] = ring_closings[j];
-                ring_closings[j] = tmp;
-            }
-        }
-    }
-
-    for (int i = 0; i < num_branches - 1; i++) {
-        for (int j = i + 1; j < num_branches; j++) {
-            if (mol->atoms[branches[i]].canon_rank > mol->atoms[branches[j]].canon_rank) {
-                int tmp = branches[i];
-                branches[i] = branches[j];
-                branches[j] = tmp;
-            }
-        }
-    }
-
-    /* 3. Ring openings (to unvisited) come first after H */
-    for (int i = 0; i < num_ring_open && num_canon < 4; i++) {
-        canon_neighbors[num_canon++] = ring_openings[i];
-    }
-
-    /* 4. Ring closings (to visited) come second */
-    for (int i = 0; i < num_ring_close && num_canon < 4; i++) {
-        canon_neighbors[num_canon++] = ring_closings[i];
-    }
-
-    /* 5. Branches/chain (other unvisited) come last */
-    for (int i = 0; i < num_branches && num_canon < 4; i++) {
-        canon_neighbors[num_canon++] = branches[i];
-    }
-
-#if 0  /* Debug output */
-    fprintf(stderr, "compute_canonical_chirality: atom %d, from_atom=%d, orig=%d, implicit_h=%d\n",
-            atom_idx, from_atom, atom->chirality, atom->implicit_h_count);
-    /* Show ring_info order for this atom's ring openings */
-    fprintf(stderr, "  ring_info order for openings: ");
-    for (int r = 0; r < writer->num_ring_info; r++) {
-        if (writer->ring_info[r].atom_from == atom_idx) {
-            fprintf(stderr, "%d(ring%d,rank%d) ",
-                    writer->ring_info[r].atom_to,
-                    writer->ring_info[r].ring_num,
-                    mol->atoms[writer->ring_info[r].atom_to].canon_rank);
-        }
-    }
-    fprintf(stderr, "\n  ring_open_targets (ring_info order): ");
-    for (int i = 0; i < num_ring_open; i++) fprintf(stderr, "%d(r%d) ", ring_openings[i], mol->atoms[ring_openings[i]].canon_rank);
-    fprintf(stderr, "\n  ring_close_targets: ");
-    for (int i = 0; i < num_ring_close; i++) fprintf(stderr, "%d(r%d) ", ring_closings[i], mol->atoms[ring_closings[i]].canon_rank);
-    fprintf(stderr, "\n  branches: ");
-    for (int i = 0; i < num_branches; i++) fprintf(stderr, "%d(r%d) ", branches[i], mol->atoms[branches[i]].canon_rank);
-    fprintf(stderr, "\n  orig[%d]: ", num_orig);
-    for (int i = 0; i < num_orig; i++) fprintf(stderr, "%d ", orig_neighbors[i]);
-    fprintf(stderr, "\n  canon[%d]: ", num_canon);
-    for (int i = 0; i < num_canon; i++) fprintf(stderr, "%d ", canon_neighbors[i]);
-    fprintf(stderr, "\n");
-#endif
-
-    return stereo_permute_chirality(atom->chirality, orig_neighbors, canon_neighbors, num_canon);
-}
-
-/* Check if neighbor is a ring opening target from atom_idx */
-static bool is_ring_opening_target(const smiles_writer_t* writer, int atom_idx, int neighbor) {
-    for (int r = 0; r < writer->num_ring_info; r++) {
-        if (writer->ring_info[r].atom_from == atom_idx &&
-            writer->ring_info[r].atom_to == neighbor) {
-            return true;
-        }
-    }
-    return false;
-}
+#include "cchem/canonicalizer/sanitize.h"
+#include "canon_internal.h"
 
 /* Default output options */
 const smiles_output_options_t SMILES_OUTPUT_DEFAULT = {
@@ -227,7 +53,10 @@ static cchem_status_t buffer_ensure(smiles_writer_t* writer, size_t needed) {
     }
 
     char* new_buf = (char*)realloc(writer->buffer, new_size);
-    if (!new_buf) return CCHEM_ERROR_MEMORY;
+    if (!new_buf) {
+        writer->has_error = true;
+        return CCHEM_ERROR_MEMORY;
+    }
 
     writer->buffer = new_buf;
     writer->buffer_size = new_size;
@@ -339,16 +168,17 @@ bool smiles_atom_needs_brackets(const molecule_t* mol, int atom_idx,
     /* Needs brackets if has non-default charge */
     if (atom->charge != 0 && options->show_charges) return true;
 
-    /* Needs brackets if has explicit H count specified */
-    if (atom->h_count >= 0) return true;
-
-    /* Aromatic heteroatoms with implicit hydrogens need brackets (e.g., [nH] for pyrrole) */
-    if (atom->aromatic && atom->implicit_h_count > 0) {
-        /* Aromatic N, O, S with hydrogens need brackets */
-        if (atom->element == ELEM_N || atom->element == ELEM_O || atom->element == ELEM_S) {
-            return true;
-        }
+    /* Needs brackets if has explicit H count that differs from default organic valence */
+    if (atom->h_count >= 0) {
+        if (!options->canonical) return true;
+        atom_t unbracketed = *atom;
+        unbracketed.h_count = -1;
+        if (atom_calc_implicit_h(&unbracketed, mol) != atom->h_count) return true;
     }
+
+    /* Pyrrole and phosphole must retain their donor H on rereading. */
+    if (atom->aromatic && atom->implicit_h_count > 0 && atom->element != ELEM_C)
+        return true;
 
     /* Needs brackets if has chirality */
     if (atom->chirality != CHIRALITY_NONE && options->show_stereo) return true;
@@ -404,7 +234,7 @@ void smiles_format_h_count(int h_count, char* buf, size_t buf_size) {
 }
 
 /* Write a single atom */
-cchem_status_t smiles_write_atom(smiles_writer_t* writer, int atom_idx, int from_atom) {
+static cchem_status_t write_atom(smiles_writer_t* writer, int atom_idx, chirality_t chiral) {
     const atom_t* atom = molecule_get_atom_const(writer->mol, atom_idx);
     if (!atom) return CCHEM_ERROR_INVALID_INPUT;
 
@@ -425,12 +255,6 @@ cchem_status_t smiles_write_atom(smiles_writer_t* writer, int atom_idx, int from
 
         /* Chirality */
         if (atom->chirality != CHIRALITY_NONE && writer->options.show_stereo) {
-            chirality_t chiral = atom->chirality;
-            if (writer->mol->is_canonical) {
-                /* Use our function that correctly handles ring opening order */
-                chiral = compute_canonical_chirality(writer, atom_idx, from_atom);
-            }
-
             switch (chiral) {
                 case CHIRALITY_CW:  buffer_append_char(writer, '@'); break;
                 case CHIRALITY_CCW: buffer_append_str(writer, "@@"); break;
@@ -474,9 +298,22 @@ cchem_status_t smiles_write_atom(smiles_writer_t* writer, int atom_idx, int from
     return CCHEM_OK;
 }
 
+cchem_status_t smiles_write_atom(smiles_writer_t* writer, int atom_idx, int from_atom) {
+    if (!writer) return CCHEM_ERROR_INVALID_INPUT;
+    const atom_t* a = molecule_get_atom_const(writer->mol, atom_idx);
+    if (!a) return CCHEM_ERROR_INVALID_INPUT;
+    chirality_t ch = a->chirality;
+    if (writer->mol->is_canonical && writer->options.show_stereo)
+        ch = stereo_get_canonical_chirality(writer->mol, atom_idx, from_atom, writer->visited);
+    return write_atom(writer, atom_idx, ch);
+}
+
 /* Write bond symbol */
 cchem_status_t smiles_write_bond(smiles_writer_t* writer, bond_type_t type,
                                  bool aromatic_context) {
+    /* Parsed slashes are stored in both type and stereo_type. */
+    if (!writer->options.show_stereo) type = bond_base_type(type);
+
     /* Don't write single bonds in normal context */
     if (type == BOND_SINGLE && !aromatic_context) return CCHEM_OK;
 
@@ -522,36 +359,40 @@ static void write_ring_openings(smiles_writer_t* writer, int atom_idx) {
     }
 }
 
-/* Find atom's position in canonical order array (for deterministic tie-breaking) */
-static int get_canon_position(const molecule_t* mol, int atom_idx) {
-    if (!mol->canon_order) return atom_idx;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->canon_order[i] == atom_idx) return i;
-    }
-    return atom_idx;  /* Fallback */
-}
-
 /* Check if we need to write ring closing at this atom */
-static void write_ring_closings(smiles_writer_t* writer, int atom_idx) {
+static void write_ring_closings(smiles_writer_t* writer, int atom_idx,
+                                const int* ring_bond_idx, const int8_t* bond_dir) {
     for (int i = 0; i < writer->num_ring_info; i++) {
         if (writer->ring_info[i].atom_to == atom_idx && !writer->ring_info[i].written_to) {
             /* Write bond type only if not single/aromatic */
-            bond_type_t bt = writer->ring_info[i].bond_type;
-            bond_type_t st = writer->ring_info[i].stereo_type;
+            bond_type_t bt = bond_base_type(writer->ring_info[i].bond_type);
+            int8_t dir = (bond_dir && ring_bond_idx) ? bond_dir[ring_bond_idx[i]] : 0;
+            bond_type_t st = BOND_NONE;
+            if (bond_dir) {
+                if (dir > 0) st = BOND_UP;
+                else if (dir < 0) st = BOND_DOWN;
+            } else if (writer->options.show_stereo) {
+                st = writer->ring_info[i].stereo_type;
+            }
 
             if (bt == BOND_DOUBLE) {
                 buffer_append_char(writer, '=');
             } else if (bt == BOND_TRIPLE) {
                 buffer_append_char(writer, '#');
+            } else if (bt == BOND_SINGLE && st == BOND_NONE &&
+                       writer->mol->atoms[atom_idx].aromatic &&
+                       writer->mol->atoms[writer->ring_info[i].atom_from].aromatic) {
+                buffer_append_char(writer, '-');
             }
 
             /* Write stereo marker for E/Z double bonds */
-            if (st != BOND_NONE && writer->options.show_stereo) {
-                /* Determine correct direction based on which atom we're at */
-                if (writer->ring_info[i].stereo_atom == atom_idx) {
+            if (st != BOND_NONE) {
+                if (bond_dir) {
+                    /* bond_dir is already oriented from atom_to -> atom_from */
+                    buffer_append_char(writer, bond_to_smiles_char(st));
+                } else if (writer->ring_info[i].stereo_atom == atom_idx) {
                     buffer_append_char(writer, bond_to_smiles_char(st));
                 } else {
-                    /* Flip direction if we're at the other atom */
                     if (st == BOND_UP) {
                         buffer_append_char(writer, bond_to_smiles_char(BOND_DOWN));
                     } else if (st == BOND_DOWN) {
@@ -566,323 +407,570 @@ static void write_ring_closings(smiles_writer_t* writer, int atom_idx) {
     }
 }
 
-/* First pass: identify ring closures */
-static void identify_rings_dfs(smiles_writer_t* writer, int atom_idx, int from_atom, int* dfs_order, int* order_idx) {
-    const atom_t* atom = molecule_get_atom_const(writer->mol, atom_idx);
-    if (!atom) return;
-
-    writer->visited[atom_idx] = true;
-    dfs_order[atom_idx] = (*order_idx)++;
-
-    /* Collect and sort neighbors by canonical rank (same as write_dfs) */
-    typedef struct {
-        int neighbor_idx;
-        int bond_idx;
-        int canon_rank;
-        int canon_pos;
-    } nb_info_t;
-
-    nb_info_t neighbors[16];
-    int num_neighbors = 0;
-
-    for (int i = 0; i < atom->num_neighbors && num_neighbors < 16; i++) {
-        int neighbor = atom->neighbors[i];
-        if (neighbor == from_atom) continue;
-
-        neighbors[num_neighbors].neighbor_idx = neighbor;
-        neighbors[num_neighbors].bond_idx = atom->neighbor_bonds[i];
-        neighbors[num_neighbors].canon_rank = writer->mol->atoms[neighbor].canon_rank;
-        neighbors[num_neighbors].canon_pos = get_canon_position(writer->mol, neighbor);
-        num_neighbors++;
-    }
-
-    /* Sort by canonical rank, with canon_pos as tie-breaker */
-    for (int i = 0; i < num_neighbors - 1; i++) {
-        for (int j = i + 1; j < num_neighbors; j++) {
-            bool swap = false;
-            if (neighbors[i].canon_rank > neighbors[j].canon_rank) {
-                swap = true;
-            } else if (neighbors[i].canon_rank == neighbors[j].canon_rank &&
-                       neighbors[i].canon_pos > neighbors[j].canon_pos) {
-                swap = true;
-            }
-            if (swap) {
-                nb_info_t tmp = neighbors[i];
-                neighbors[i] = neighbors[j];
-                neighbors[j] = tmp;
-            }
-        }
-    }
-
-    /* Check for ring closures */
-    for (int i = 0; i < num_neighbors; i++) {
-        int neighbor = neighbors[i].neighbor_idx;
-
-        if (writer->visited[neighbor]) {
-            /* This is a back edge - ring closure */
-            int bond_idx = neighbors[i].bond_idx;
-            const bond_t* bond = molecule_get_bond_const(writer->mol, bond_idx);
-
-            if (writer->num_ring_info < 100) {
-                int ring_num = get_ring_num(writer);
-                writer->ring_info[writer->num_ring_info].atom_from = neighbor;  /* Earlier atom */
-                writer->ring_info[writer->num_ring_info].atom_to = atom_idx;    /* Current atom */
-                writer->ring_info[writer->num_ring_info].ring_num = ring_num;
-                writer->ring_info[writer->num_ring_info].bond_type = bond ? bond->type : BOND_SINGLE;
-                writer->ring_info[writer->num_ring_info].stereo_type = bond ? bond->stereo_type : BOND_NONE;
-                writer->ring_info[writer->num_ring_info].stereo_atom = bond ? bond->stereo_atom : -1;
-                writer->ring_info[writer->num_ring_info].written_from = false;
-                writer->ring_info[writer->num_ring_info].written_to = false;
-                writer->num_ring_info++;
-            }
-        }
-    }
-
-    /* Recurse to unvisited neighbors in canonical order */
-    for (int i = 0; i < num_neighbors; i++) {
-        int neighbor = neighbors[i].neighbor_idx;
-        if (writer->visited[neighbor]) continue;
-
-        identify_rings_dfs(writer, neighbor, atom_idx, dfs_order, order_idx);
-    }
-}
-
-/* Structure for sorting neighbors by canonical rank */
+/* The first pass builds a spanning forest and records ring closures;
+ * the second writes exactly that forest. Per-atom cursors avoid recursing
+ * through a long SMILES on a worker thread's small stack. */
 typedef struct {
-    int neighbor_idx;
-    int bond_idx;
-    int canon_rank;
-    int canon_pos;  /* Position in canonical order (for tie-breaking) */
-} neighbor_info_t;
+    int position, parent, cursor, count, dfs_pos;
+    int bonds[MAX_NEIGHBORS];
+} traversal_t;
 
-static int neighbor_compare(const void* a, const void* b) {
-    const neighbor_info_t* na = (const neighbor_info_t*)a;
-    const neighbor_info_t* nb = (const neighbor_info_t*)b;
-    /* Primary sort by canonical rank */
-    if (na->canon_rank != nb->canon_rank) {
-        return na->canon_rank - nb->canon_rank;
-    }
-    /* Secondary sort by position in canonical order (for deterministic tie-breaking) */
-    return na->canon_pos - nb->canon_pos;
+static bool neighbor_before(const molecule_t* mol, const traversal_t* tree, int a, int b) {
+    int ra = mol->atoms[a].canon_rank, rb = mol->atoms[b].canon_rank;
+    return ra != rb ? ra < rb : tree[a].position < tree[b].position;
 }
 
-/* DFS traversal to generate SMILES */
-static void write_dfs(smiles_writer_t* writer, int atom_idx, int from_atom, bond_type_t from_bond) {
-    const atom_t* atom = molecule_get_atom_const(writer->mol, atom_idx);
-    if (!atom) return;
+static cchem_status_t visit_atom(smiles_writer_t* w, traversal_t* tree, int i, int parent,
+                                 int* dfs_counter, int* ring_bond_idx) {
+    const molecule_t* mol = w->mol;
+    const atom_t* a = &mol->atoms[i];
+    traversal_t* node = &tree[i];
+    w->visited[i] = true;
+    node->parent = parent;
+    node->dfs_pos = (*dfs_counter)++;
+    for (int k = 0; k < a->num_neighbors; k++) {
+        int j = a->neighbors[k], edge = a->neighbor_bonds[k];
+        if (j == parent) continue;
+        int pos = node->count++;
+        while (pos > 0) {
+            int prev = bond_get_other_atom(&mol->bonds[node->bonds[pos - 1]], i);
+            if (!neighbor_before(mol, tree, j, prev)) break;
+            node->bonds[pos] = node->bonds[pos - 1];
+            pos--;
+        }
+        node->bonds[pos] = edge;
+    }
+    int pending = 0;
+    for (int k = 0; k < node->count; k++) {
+        int edge = node->bonds[k];
+        const bond_t* b = &mol->bonds[edge];
+        int j = bond_get_other_atom(b, i);
+        if (!w->visited[j]) {
+            node->bonds[pending++] = edge;
+            continue;
+        }
+        if (w->num_ring_info >= 99) return CCHEM_ERROR_RING_CLOSURE;
+        int ridx = w->num_ring_info++;
+        ring_closure_info_t* closure = &w->ring_info[ridx];
+        *closure = (ring_closure_info_t){
+            .atom_from = j, .atom_to = i, .ring_num = get_ring_num(w),
+            .bond_type = b->type, .stereo_type = b->stereo_type, .stereo_atom = b->stereo_atom
+        };
+        if (ring_bond_idx) ring_bond_idx[ridx] = edge;
+    }
+    node->count = pending;
+    return CCHEM_OK;
+}
 
-    writer->visited[atom_idx] = true;
+static cchem_status_t build_tree(smiles_writer_t* w, traversal_t* tree, int root,
+                                 int* dfs_counter, int* ring_bond_idx) {
+    int i = root;
+    cchem_status_t status = visit_atom(w, tree, root, -1, dfs_counter, ring_bond_idx);
+    while (i >= 0 && status == CCHEM_OK) {
+        traversal_t* node = &tree[i];
+        if (node->cursor == node->count) {
+            node->cursor = 0;
+            i = node->parent;
+            continue;
+        }
+        const bond_t* b = &w->mol->bonds[node->bonds[node->cursor]];
+        int child = bond_get_other_atom(b, i);
+        if (w->visited[child]) {
+            /* The edge was closed from a descendant. */
+            node->count--;
+            memmove(&node->bonds[node->cursor], &node->bonds[node->cursor + 1],
+                    (size_t)(node->count - node->cursor) * sizeof(int));
+            continue;
+        }
+        node->cursor++;
+        status = visit_atom(w, tree, child, i, dfs_counter, ring_bond_idx);
+        i = child;
+    }
+    return status;
+}
 
-    /* Write bond from parent (if not first atom) */
-    if (from_atom >= 0) {
-        const atom_t* from = molecule_get_atom_const(writer->mol, from_atom);
-        bool aromatic_context = (atom->aromatic && from->aromatic);
+/* ============================================================================
+ * Canonical E/Z double-bond directional slash assignment on the DFS tree
+ * ============================================================================ */
 
-        /* Handle stereo bonds */
-        if (bond_is_stereo(from_bond) && writer->options.show_stereo) {
-            buffer_append_char(writer, bond_to_smiles_char(from_bond));
+typedef struct {
+    int u, v;          /* dfs_pos[u] < dfs_pos[v] */
+    int un[2], ub[2], nu; /* single-bond neighbors/bonds of u, sorted by dfs_pos */
+    int vn[2], vb[2], nv; /* single-bond neighbors/bonds of v, sorted by dfs_pos */
+    int rel;           /* +1 = CIS (un[0], vn[0]), -1 = TRANS */
+} writer_ez_t;
+
+static int writer_ez_cmp(const void* a, const void* b) {
+    const writer_ez_t* x = (const writer_ez_t*)a;
+    const writer_ez_t* y = (const writer_ez_t*)b;
+    /* Stored u/v already ordered; compare by u's then v's dfs_pos passed via rel?
+     * We sort using insertion sort with access to tree->dfs_pos instead. */
+    (void)x; (void)y;
+    return 0;
+}
+
+static inline int ez_dir_from(const int8_t* bond_dir, const int* emit_from, int e, int x) {
+    int d = bond_dir[e];
+    return emit_from[e] == x ? d : -d;
+}
+
+static inline void ez_set_dir_from(int8_t* bond_dir, const int* emit_from, int e, int x, int sign) {
+    bond_dir[e] = (int8_t)(emit_from[e] == x ? sign : -sign);
+}
+
+static int ez_pick_bond(int x, const int* nbrs, const int* bonds, int count,
+                        const traversal_t* tree, const smiles_writer_t* w,
+                        const int* ring_bond_idx, const bool* is_ring_edge,
+                        const int* atom_db, const int8_t* bond_dir) {
+    /* Priority 1: reuse an already-marked bond if present */
+    for (int m = 0; m < count; m++) {
+        if (bond_dir[bonds[m]] != 0) return m;
+    }
+    int best = 0;
+    int best_score = 1000000000;
+    for (int m = 0; m < count; m++) {
+        int e = bonds[m];
+        int nb = nbrs[m];
+        int score = (atom_db[nb] >= 0) ? 0 : 100000;
+        if (!is_ring_edge[e]) {
+            if (nb == tree[x].parent) {
+                score += 0;
+            } else {
+                int sub = 1;
+                for (int p = 0; p < tree[x].count; p++) {
+                    if (tree[x].bonds[p] == e) { sub = p + 1; break; }
+                }
+                score += sub;
+            }
         } else {
-            smiles_write_bond(writer, from_bond, aromatic_context);
+            int sub = 0;
+            for (int r = 0; r < w->num_ring_info; r++) {
+                if (ring_bond_idx[r] == e) { sub = r; break; }
+            }
+            score += 10000 + sub;
+        }
+        if (score < best_score) {
+            best_score = score;
+            best = m;
+        }
+    }
+    return best;
+}
+
+static bool ez_get_known_dir(int x, const int* nbrs, const int* bonds, int count,
+                             const writer_ez_t* dbs, const int* atom_db,
+                             const int8_t* atom_ref_dir, const int* emit_from,
+                             int8_t* bond_dir, int* out_ref_dir) {
+    /* Already-marked bond at x? */
+    for (int m = 0; m < count; m++) {
+        if (bond_dir[bonds[m]] != 0) {
+            int d = ez_dir_from(bond_dir, emit_from, bonds[m], x);
+            *out_ref_dir = (m == 0) ? d : -d;
+            return true;
+        }
+    }
+    /* Neighbor z belongs to an already-oriented stereo double bond? */
+    for (int m = 0; m < count; m++) {
+        int z = nbrs[m];
+        int k2 = atom_db[z];
+        if (k2 < 0 || atom_ref_dir[z] == 0) continue;
+        const writer_ez_t* d2 = &dbs[k2];
+        int z_nbr0 = (d2->u == z) ? d2->un[0] : d2->vn[0];
+        int dir_z_to_x = (z_nbr0 == x) ? atom_ref_dir[z] : -atom_ref_dir[z];
+        ez_set_dir_from(bond_dir, emit_from, bonds[m], z, dir_z_to_x);
+        int dir_x_to_z = -dir_z_to_x;
+        *out_ref_dir = (m == 0) ? dir_x_to_z : -dir_x_to_z;
+        return true;
+    }
+    return false;
+}
+
+static void assign_canonical_ez(const smiles_writer_t* w, const traversal_t* tree,
+                                const int* ring_bond_idx, const int* sym_classes,
+                                int8_t* bond_dir) {
+    const molecule_t* mol = w->mol;
+    int n = mol->num_atoms;
+    int m = mol->num_bonds;
+    if (m <= 0) return;
+
+    memset(bond_dir, 0, (size_t)m * sizeof(int8_t));
+
+    int s_efrom[256], s_eto[256], s_adb[256], s_q[256];
+    bool s_irc[256], s_done[256];
+    int8_t s_aref[256];
+    writer_ez_t s_dbs[128];
+
+    int* emit_from = (m <= 256) ? s_efrom : (int*)malloc((size_t)m * sizeof(int));
+    int* emit_to = (m <= 256) ? s_eto : (int*)malloc((size_t)m * sizeof(int));
+    bool* is_ring_edge = (m <= 256) ? s_irc : (bool*)malloc((size_t)m * sizeof(bool));
+    int* atom_db = (n <= 256) ? s_adb : (int*)malloc((size_t)n * sizeof(int));
+    int8_t* atom_ref_dir = (n <= 256) ? s_aref : (int8_t*)malloc((size_t)n * sizeof(int8_t));
+    writer_ez_t* dbs = (m <= 128) ? s_dbs : (writer_ez_t*)malloc((size_t)m * sizeof(writer_ez_t));
+    bool* db_done = (m <= 256) ? s_done : (bool*)malloc((size_t)m * sizeof(bool));
+    int* queue = (m <= 256) ? s_q : (int*)malloc((size_t)m * sizeof(int));
+
+    if (!emit_from || !emit_to || !is_ring_edge || !atom_db || !atom_ref_dir ||
+        !dbs || !db_done || !queue) {
+        goto cleanup;
+    }
+
+    for (int i = 0; i < m; i++) {
+        emit_from[i] = mol->bonds[i].atom1;
+        emit_to[i] = mol->bonds[i].atom2;
+        is_ring_edge[i] = false;
+    }
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < tree[i].count; k++) {
+            int e = tree[i].bonds[k];
+            int child = bond_get_other_atom(&mol->bonds[e], i);
+            emit_from[e] = i;
+            emit_to[e] = child;
+            is_ring_edge[e] = false;
+        }
+    }
+    for (int r = 0; r < w->num_ring_info; r++) {
+        int e = ring_bond_idx[r];
+        emit_from[e] = w->ring_info[r].atom_to;
+        emit_to[e] = w->ring_info[r].atom_from;
+        is_ring_edge[e] = true;
+    }
+
+    /* Extract all specified stereo double bonds */
+    int num_dbs = 0;
+    for (int b = 0; b < m; b++) {
+        const bond_t* bond = &mol->bonds[b];
+        if (bond->type != BOND_DOUBLE) continue;
+        int u = bond->atom1, v = bond->atom2;
+        if (tree[v].dfs_pos < tree[u].dfs_pos) { int t = u; u = v; v = t; }
+
+        const atom_t* au = &mol->atoms[u];
+        const atom_t* av = &mol->atoms[v];
+        int un[2], ub[2], nu = 0;
+        int vn[2], vb[2], nv = 0;
+        for (int j = 0; j < au->num_neighbors && nu < 2; j++) {
+            int nb = au->neighbors[j];
+            if (nb == v) continue;
+            int eb = au->neighbor_bonds[j];
+            bond_type_t sbt = bond_base_type(mol->bonds[eb].type);
+            if (sbt != BOND_DOUBLE && sbt != BOND_TRIPLE) {
+                un[nu] = nb; ub[nu] = eb; nu++;
+            }
+        }
+        for (int j = 0; j < av->num_neighbors && nv < 2; j++) {
+            int nb = av->neighbors[j];
+            if (nb == u) continue;
+            int eb = av->neighbor_bonds[j];
+            bond_type_t sbt = bond_base_type(mol->bonds[eb].type);
+            if (sbt != BOND_DOUBLE && sbt != BOND_TRIPLE) {
+                vn[nv] = nb; vb[nv] = eb; nv++;
+            }
+        }
+        if (nu < 1 || nv < 1) continue;
+
+        /* Strip non-stereogenic double bonds with identical substituents on one end */
+        if (sym_classes) {
+            if (nu == 2 && sym_classes[un[0]] == sym_classes[un[1]]) continue;
+            if (nv == 2 && sym_classes[vn[0]] == sym_classes[vn[1]]) continue;
+        }
+
+        /* Sort substituents by canonical dfs_pos */
+        if (nu == 2 && tree[un[1]].dfs_pos < tree[un[0]].dfs_pos) {
+            int tn = un[0]; un[0] = un[1]; un[1] = tn;
+            int tb = ub[0]; ub[0] = ub[1]; ub[1] = tb;
+        }
+        if (nv == 2 && tree[vn[1]].dfs_pos < tree[vn[0]].dfs_pos) {
+            int tn = vn[0]; vn[0] = vn[1]; vn[1] = tn;
+            int tb = vb[0]; vb[0] = vb[1]; vb[1] = tb;
+        }
+
+        int r1 = (u == bond->atom1) ? un[0] : vn[0];
+        int r2 = (u == bond->atom1) ? vn[0] : un[0];
+        stereo_ez_t ez = stereo_calc_ez(mol, b, r1, r2);
+        if (ez == STEREO_NONE) continue;
+
+        dbs[num_dbs++] = (writer_ez_t){
+            .u = u, .v = v,
+            .un = {un[0], nu > 1 ? un[1] : -1},
+            .ub = {ub[0], nu > 1 ? ub[1] : -1}, .nu = nu,
+            .vn = {vn[0], nv > 1 ? vn[1] : -1},
+            .vb = {vb[0], nv > 1 ? vb[1] : -1}, .nv = nv,
+            .rel = (ez == STEREO_CIS) ? 1 : -1
+        };
+    }
+
+    if (num_dbs == 0) goto cleanup;
+
+    /* Sort stereo double bonds by (dfs_pos[u], dfs_pos[v]) ascending */
+    for (int i = 1; i < num_dbs; i++) {
+        writer_ez_t key = dbs[i];
+        int j = i;
+        while (j > 0 && (tree[dbs[j - 1].u].dfs_pos > tree[key.u].dfs_pos ||
+                         (tree[dbs[j - 1].u].dfs_pos == tree[key.u].dfs_pos &&
+                          tree[dbs[j - 1].v].dfs_pos > tree[key.v].dfs_pos))) {
+            dbs[j] = dbs[j - 1];
+            j--;
+        }
+        dbs[j] = key;
+    }
+
+    for (int i = 0; i < n; i++) {
+        atom_db[i] = -1;
+        atom_ref_dir[i] = 0;
+    }
+    for (int k = 0; k < num_dbs; k++) {
+        atom_db[dbs[k].u] = k;
+        atom_db[dbs[k].v] = k;
+        db_done[k] = false;
+    }
+
+    /* Assign canonical slashes per coupled component */
+    for (int root = 0; root < num_dbs; root++) {
+        if (db_done[root]) continue;
+        writer_ez_t* dr = &dbs[root];
+
+        int mu = ez_pick_bond(dr->u, dr->un, dr->ub, dr->nu, tree, w,
+                              ring_bond_idx, is_ring_edge, atom_db, bond_dir);
+        /* First directional bond of each coupled component is always '/' in emission direction */
+        bond_dir[dr->ub[mu]] = 1;
+        int du_m = ez_dir_from(bond_dir, emit_from, dr->ub[mu], dr->u);
+        int du_0 = (mu == 0) ? du_m : -du_m;
+        int dv_0 = du_0 * dr->rel;
+        atom_ref_dir[dr->u] = (int8_t)du_0;
+        atom_ref_dir[dr->v] = (int8_t)dv_0;
+
+        int mv = ez_pick_bond(dr->v, dr->vn, dr->vb, dr->nv, tree, w,
+                              ring_bond_idx, is_ring_edge, atom_db, bond_dir);
+        ez_set_dir_from(bond_dir, emit_from, dr->vb[mv], dr->v, (mv == 0) ? dv_0 : -dv_0);
+        db_done[root] = true;
+
+        int head = 0, tail = 0;
+        for (int p = 0; p < dr->nu; p++) {
+            int k2 = atom_db[dr->un[p]];
+            if (k2 >= 0 && !db_done[k2]) queue[tail++] = k2;
+        }
+        for (int p = 0; p < dr->nv; p++) {
+            int k2 = atom_db[dr->vn[p]];
+            if (k2 >= 0 && !db_done[k2]) queue[tail++] = k2;
+        }
+
+        while (head < tail) {
+            int curr = queue[head++];
+            if (db_done[curr]) continue;
+            writer_ez_t* dc = &dbs[curr];
+
+            int cu_0 = 0, cv_0 = 0;
+            bool has_u = ez_get_known_dir(dc->u, dc->un, dc->ub, dc->nu, dbs, atom_db,
+                                          atom_ref_dir, emit_from, bond_dir, &cu_0);
+            bool has_v = ez_get_known_dir(dc->v, dc->vn, dc->vb, dc->nv, dbs, atom_db,
+                                          atom_ref_dir, emit_from, bond_dir, &cv_0);
+            if (has_u && !has_v) {
+                cv_0 = cu_0 * dc->rel;
+                int m2 = ez_pick_bond(dc->v, dc->vn, dc->vb, dc->nv, tree, w,
+                                      ring_bond_idx, is_ring_edge, atom_db, bond_dir);
+                ez_set_dir_from(bond_dir, emit_from, dc->vb[m2], dc->v, (m2 == 0) ? cv_0 : -cv_0);
+            } else if (has_v && !has_u) {
+                cu_0 = cv_0 * dc->rel;
+                int m2 = ez_pick_bond(dc->u, dc->un, dc->ub, dc->nu, tree, w,
+                                      ring_bond_idx, is_ring_edge, atom_db, bond_dir);
+                ez_set_dir_from(bond_dir, emit_from, dc->ub[m2], dc->u, (m2 == 0) ? cu_0 : -cu_0);
+            } else if (!has_u && !has_v) {
+                /* Fallback: should not occur for connected component */
+                int m1 = ez_pick_bond(dc->u, dc->un, dc->ub, dc->nu, tree, w,
+                                      ring_bond_idx, is_ring_edge, atom_db, bond_dir);
+                bond_dir[dc->ub[m1]] = 1;
+                int dm = ez_dir_from(bond_dir, emit_from, dc->ub[m1], dc->u);
+                cu_0 = (m1 == 0) ? dm : -dm;
+                cv_0 = cu_0 * dc->rel;
+                int m2 = ez_pick_bond(dc->v, dc->vn, dc->vb, dc->nv, tree, w,
+                                      ring_bond_idx, is_ring_edge, atom_db, bond_dir);
+                ez_set_dir_from(bond_dir, emit_from, dc->vb[m2], dc->v, (m2 == 0) ? cv_0 : -cv_0);
+            }
+            atom_ref_dir[dc->u] = (int8_t)cu_0;
+            atom_ref_dir[dc->v] = (int8_t)cv_0;
+            db_done[curr] = true;
+
+            for (int p = 0; p < dc->nu; p++) {
+                int k2 = atom_db[dc->un[p]];
+                if (k2 >= 0 && !db_done[k2]) queue[tail++] = k2;
+            }
+            for (int p = 0; p < dc->nv; p++) {
+                int k2 = atom_db[dc->vn[p]];
+                if (k2 >= 0 && !db_done[k2]) queue[tail++] = k2;
+            }
         }
     }
 
-    /* Write atom (pass from_atom for chirality calculation) */
-    smiles_write_atom(writer, atom_idx, from_atom);
+cleanup:
+    (void)writer_ez_cmp;
+    if (emit_from != s_efrom) free(emit_from);
+    if (emit_to != s_eto) free(emit_to);
+    if (is_ring_edge != s_irc) free(is_ring_edge);
+    if (atom_db != s_adb) free(atom_db);
+    if (atom_ref_dir != s_aref) free(atom_ref_dir);
+    if (dbs != s_dbs) free(dbs);
+    if (db_done != s_done) free(db_done);
+    if (queue != s_q) free(queue);
+}
 
-    /* Write any ring openings at this atom */
-    write_ring_openings(writer, atom_idx);
+/* Use exactly the order that write_tree emits. The whole component
+ * has already been visited during tree construction, so the visited
+ * flags cannot distinguish ring closures from branches at this point. */
+static chirality_t tree_chirality(const smiles_writer_t* w, const traversal_t* node, int i) {
+    const atom_t* a = &w->mol->atoms[i];
+    if (a->chirality == CHIRALITY_NONE || !w->options.show_stereo || atom_get_degree(a) > 4)
+        return CHIRALITY_NONE;
 
-    /* Write any ring closings at this atom */
-    write_ring_closings(writer, atom_idx);
+    int emitted[4], count = 0;
+    if (node->parent >= 0) emitted[count++] = node->parent;
+    if (a->implicit_h_count) emitted[count++] = -1;
+    for (int k = 0; k < w->num_ring_info; k++)
+        if (w->ring_info[k].atom_from == i) emitted[count++] = w->ring_info[k].atom_to;
+    for (int k = 0; k < w->num_ring_info; k++)
+        if (w->ring_info[k].atom_to == i) emitted[count++] = w->ring_info[k].atom_from;
+    for (int k = 0; k < node->count; k++)
+        emitted[count++] = bond_get_other_atom(&w->mol->bonds[node->bonds[k]], i);
+    return stereo_calc_chirality(w->mol, i, emitted, count);
+}
 
-    /* Collect unvisited neighbors and sort by canonical rank */
-    neighbor_info_t neighbors[16];  /* Max 16 neighbors */
-    int num_unvisited = 0;
+static void write_tree(smiles_writer_t* w, traversal_t* tree, int root,
+                       const int* ring_bond_idx, const int8_t* bond_dir) {
+    int i = root;
+    while (i >= 0) {
+        traversal_t* node = &tree[i];
+        if (node->cursor == 0) {
+            write_atom(w, i, tree_chirality(w, node, i));
+            write_ring_openings(w, i);
+            write_ring_closings(w, i, ring_bond_idx, bond_dir);
+        }
+        if (node->cursor == node->count) {
+            i = node->parent;
+            if (i >= 0 && tree[i].cursor < tree[i].count) buffer_append_char(w, ')');
+            continue;
+        }
+        int edge = node->bonds[node->cursor++];
+        const bond_t* b = &w->mol->bonds[edge];
+        int next = bond_get_other_atom(b, i);
+        /* All but the last child are parenthesized branches. */
+        if (node->cursor < node->count) buffer_append_char(w, '(');
+        if (bond_dir) {
+            if (bond_dir[edge] != 0) {
+                buffer_append_char(w, bond_dir[edge] > 0 ? '/' : '\\');
+            } else {
+                bool aromatic = w->mol->atoms[i].aromatic && w->mol->atoms[next].aromatic;
+                smiles_write_bond(w, bond_base_type(b->type), aromatic);
+            }
+        } else if (b->stereo_type != BOND_NONE && w->options.show_stereo) {
+            bond_type_t type = b->stereo_type;
+            if (b->stereo_atom != i) type = type == BOND_UP ? BOND_DOWN : BOND_UP;
+            buffer_append_char(w, bond_to_smiles_char(type));
+        } else {
+            bool aromatic = w->mol->atoms[i].aromatic && w->mol->atoms[next].aromatic;
+            smiles_write_bond(w, b->type, aromatic);
+        }
+        i = next;
+    }
+}
 
-    for (int i = 0; i < atom->num_neighbors && num_unvisited < 16; i++) {
-        int neighbor = atom->neighbors[i];
+static cchem_status_t write_smiles_internal(smiles_writer_t* writer, const int* sym_classes) {
+    writer->buffer_pos = 0;
+    writer->buffer[0] = '\0';
+    writer->num_pending = writer->num_ring_info = 0;
+    writer->has_error = false;
+    writer->ring_num_stack_top = 0;
+    for (int i = 99; i >= 1; i--) writer->ring_num_stack[writer->ring_num_stack_top++] = i;
+    int n = writer->mol->num_atoms;
+    if (n <= 0) return CCHEM_OK;
 
-        if (neighbor == from_atom) continue;
-        if (writer->visited[neighbor]) continue;
+    traversal_t stack_tree[256];
+    int stack_roots[256];
+    traversal_t* tree = (n <= 256) ? stack_tree : (traversal_t*)calloc((size_t)n, sizeof(*tree));
+    int* roots = (n <= 256) ? stack_roots : (int*)malloc((size_t)n * sizeof(int));
+    if (!tree || !roots) {
+        if (tree != stack_tree) free(tree);
+        if (roots != stack_roots) free(roots);
+        return CCHEM_ERROR_MEMORY;
+    }
+    if (n <= 256) memset(tree, 0, (size_t)n * sizeof(*tree));
 
-        /* Skip neighbors that are ring closure targets from this atom */
-        bool is_ring_target = false;
-        for (int r = 0; r < writer->num_ring_info; r++) {
-            if (writer->ring_info[r].atom_from == atom_idx && writer->ring_info[r].atom_to == neighbor) {
-                is_ring_target = true;
+    const int* order = writer->atom_order;
+    memset(writer->visited, 0, (size_t)n * sizeof(bool));
+    for (int i = 0; i < n; i++) {
+        int a = writer->mol->canon_order ? writer->mol->canon_order[i] : i;
+        tree[a].position = i;
+    }
+
+    int ring_bond_idx[100];
+    int dfs_counter = 0;
+    int num_roots = 0;
+    cchem_status_t status = CCHEM_OK;
+    for (int i = 0; i < n; i++) {
+        int root = order ? order[i] : i;
+        if (root < 0 || root >= n) {
+            status = CCHEM_ERROR_INVALID_INPUT;
+            break;
+        }
+        if (writer->visited[root]) continue;
+        roots[num_roots++] = root;
+        status = build_tree(writer, tree, root, &dfs_counter, ring_bond_idx);
+        if (status != CCHEM_OK) break;
+    }
+
+    int8_t stack_bdir[256];
+    int8_t* bond_dir = NULL;
+    if (status == CCHEM_OK && writer->options.canonical && writer->options.show_stereo) {
+        bool has_dir = false;
+        for (int b = 0; b < writer->mol->num_bonds; b++) {
+            if (bond_is_stereo(writer->mol->bonds[b].stereo_type) ||
+                bond_is_stereo(writer->mol->bonds[b].type)) {
+                has_dir = true;
                 break;
             }
         }
-        if (is_ring_target) continue;
-
-        neighbors[num_unvisited].neighbor_idx = neighbor;
-        neighbors[num_unvisited].bond_idx = atom->neighbor_bonds[i];
-        neighbors[num_unvisited].canon_rank = writer->mol->atoms[neighbor].canon_rank;
-        neighbors[num_unvisited].canon_pos = get_canon_position(writer->mol, neighbor);
-        num_unvisited++;
-    }
-
-    /* Sort neighbors by canonical rank (with canon_pos as tie-breaker) */
-    if (num_unvisited > 1) {
-        qsort(neighbors, num_unvisited, sizeof(neighbor_info_t), neighbor_compare);
-    }
-
-    /*
-     * Visit neighbors: write branches first (in parentheses), then main chain last.
-     * In SMILES, branches must appear BEFORE the main chain continuation because
-     * the parser attaches branches to the current atom on the stack.
-     *
-     * If we have neighbors sorted by rank [a, b, c] (lowest rank first),
-     * the last one (c) becomes the main chain continuation, and [a, b] are branches.
-     * We write: (a)(b)c so that branches attach to the current atom before we move to c.
-     *
-     * Exception: if there's only one neighbor, it's the main chain (no parentheses).
-     */
-    if (num_unvisited == 1) {
-        /* Single neighbor - just continue main chain */
-        int neighbor = neighbors[0].neighbor_idx;
-        int bond_idx = neighbors[0].bond_idx;
-
-        const bond_t* bond = molecule_get_bond_const(writer->mol, bond_idx);
-        bond_type_t bt = bond ? bond->type : BOND_SINGLE;
-
-        if (bond && bond->stereo_type != BOND_NONE && writer->options.show_stereo) {
-            if (bond->stereo_atom == atom_idx) {
-                bt = bond->stereo_type;
+        if (has_dir) {
+            int m = writer->mol->num_bonds;
+            bond_dir = (m <= 256) ? stack_bdir : (int8_t*)malloc((size_t)m * sizeof(int8_t));
+            if (!bond_dir) {
+                status = CCHEM_ERROR_MEMORY;
             } else {
-                if (bond->stereo_type == BOND_UP) bt = BOND_DOWN;
-                else if (bond->stereo_type == BOND_DOWN) bt = BOND_UP;
+                assign_canonical_ez(writer, tree, ring_bond_idx, sym_classes, bond_dir);
             }
-        }
-
-        write_dfs(writer, neighbor, atom_idx, bt);
-    } else if (num_unvisited > 1) {
-        /* Multiple neighbors: write branches first, main chain last */
-        /* Main chain is the LAST neighbor (highest rank among unvisited) */
-        int main_chain_idx = num_unvisited - 1;
-
-        /* Write all branches first (all except the last one) */
-        for (int i = 0; i < main_chain_idx; i++) {
-            int neighbor = neighbors[i].neighbor_idx;
-            int bond_idx = neighbors[i].bond_idx;
-
-            const bond_t* bond = molecule_get_bond_const(writer->mol, bond_idx);
-            bond_type_t bt = bond ? bond->type : BOND_SINGLE;
-
-            if (bond && bond->stereo_type != BOND_NONE && writer->options.show_stereo) {
-                if (bond->stereo_atom == atom_idx) {
-                    bt = bond->stereo_type;
-                } else {
-                    if (bond->stereo_type == BOND_UP) bt = BOND_DOWN;
-                    else if (bond->stereo_type == BOND_DOWN) bt = BOND_UP;
-                }
-            }
-
-            buffer_append_char(writer, '(');
-            write_dfs(writer, neighbor, atom_idx, bt);
-            buffer_append_char(writer, ')');
-        }
-
-        /* Write main chain last (no parentheses) */
-        {
-            int neighbor = neighbors[main_chain_idx].neighbor_idx;
-            int bond_idx = neighbors[main_chain_idx].bond_idx;
-
-            const bond_t* bond = molecule_get_bond_const(writer->mol, bond_idx);
-            bond_type_t bt = bond ? bond->type : BOND_SINGLE;
-
-            if (bond && bond->stereo_type != BOND_NONE && writer->options.show_stereo) {
-                if (bond->stereo_atom == atom_idx) {
-                    bt = bond->stereo_type;
-                } else {
-                    if (bond->stereo_type == BOND_UP) bt = BOND_DOWN;
-                    else if (bond->stereo_type == BOND_DOWN) bt = BOND_UP;
-                }
-            }
-
-            write_dfs(writer, neighbor, atom_idx, bt);
         }
     }
+
+    if (status == CCHEM_OK) {
+        for (int r = 0; r < num_roots; r++) {
+            if (r > 0) buffer_append_char(writer, '.');
+            write_tree(writer, tree, roots[r], ring_bond_idx, bond_dir);
+        }
+    }
+
+    if (bond_dir && bond_dir != stack_bdir) free(bond_dir);
+    if (tree != stack_tree) free(tree);
+    if (roots != stack_roots) free(roots);
+    return writer->has_error ? CCHEM_ERROR_MEMORY : status;
+}
+
+static cchem_status_t write_smiles(smiles_writer_t* writer) {
+    return write_smiles_internal(writer, NULL);
 }
 
 cchem_status_t smiles_writer_write(smiles_writer_t* writer) {
     if (!writer || !writer->mol) return CCHEM_ERROR_INVALID_INPUT;
+    if (!writer->options.kekulize) return write_smiles(writer);
 
-    /* Reset state */
-    writer->buffer_pos = 0;
-    writer->buffer[0] = '\0';
-    writer->num_pending = 0;
-
-    /* Reset ring closure tracking */
-    writer->num_ring_info = 0;
-
-    /* Reset ring number stack */
-    writer->next_ring_num = 1;
-    writer->ring_num_stack_top = 0;
-    for (int i = 1; i <= 99; i++) {
-        writer->ring_num_stack[writer->ring_num_stack_top++] = 100 - i;
+    /* A request for Kekule output must not change subsequent descriptors
+     * on the caller's aromatic molecule. */
+    const molecule_t* original = writer->mol;
+    molecule_t* copy = molecule_clone(original);
+    if (!copy) return CCHEM_ERROR_MEMORY;
+    cchem_status_t status = molecule_kekulize(copy);
+    if (status == CCHEM_OK) {
+        writer->mol = copy;
+        status = write_smiles(writer);
+        writer->mol = original;
     }
-
-    int num_atoms = writer->mol->num_atoms;
-    if (num_atoms <= 0) {
-        return CCHEM_OK;
-    }
-
-    memset(writer->visited, 0, (size_t)num_atoms * sizeof(bool));
-
-    /* Determine traversal order */
-    const int* order = writer->atom_order;
-    int* default_order = NULL;
-
-    if (!order) {
-        default_order = (int*)calloc(num_atoms, sizeof(int));
-        if (!default_order) return CCHEM_ERROR_MEMORY;
-        for (int i = 0; i < num_atoms; i++) {
-            default_order[i] = i;
-        }
-        order = default_order;
-    }
-
-    /* Allocate DFS order tracking array */
-    int* dfs_order = (int*)calloc(num_atoms, sizeof(int));
-    if (!dfs_order) {
-        if (default_order) free(default_order);
-        return CCHEM_ERROR_MEMORY;
-    }
-    memset(dfs_order, -1, (size_t)num_atoms * sizeof(int));
-
-    /* FIRST PASS: Identify all ring closures */
-    int order_idx = 0;
-    for (int i = 0; i < num_atoms; i++) {
-        int start_atom = order[i];
-        if (writer->visited[start_atom]) continue;
-        identify_rings_dfs(writer, start_atom, -1, dfs_order, &order_idx);
-    }
-
-    free(dfs_order);
-
-    /* Reset visited for second pass */
-    memset(writer->visited, 0, (size_t)num_atoms * sizeof(bool));
-
-    /* SECOND PASS: Write SMILES with ring closures */
-    bool first_fragment = true;
-
-    for (int i = 0; i < num_atoms; i++) {
-        int start_atom = order[i];
-
-        if (writer->visited[start_atom]) continue;
-
-        if (!first_fragment) {
-            buffer_append_char(writer, '.');
-        }
-        first_fragment = false;
-
-        write_dfs(writer, start_atom, -1, BOND_NONE);
-    }
-
-    if (default_order) free(default_order);
-
-    return CCHEM_OK;
+    molecule_free(copy);
+    return status;
 }
 
 const char* smiles_writer_get_smiles(const smiles_writer_t* writer) {
@@ -900,28 +988,65 @@ const char* smiles_writer_get_error(const smiles_writer_t* writer) {
     return writer->error_msg;
 }
 
-/* High-level function */
-char* molecule_to_smiles(const molecule_t* mol, const smiles_output_options_t* options) {
+char* molecule_to_smiles_with_sym(const molecule_t* mol,
+                                  const smiles_output_options_t* options,
+                                  const int* sym_classes) {
     if (!mol) return NULL;
 
-    smiles_writer_t* writer = smiles_writer_create(mol, options);
-    if (!writer) return NULL;
-
-    /* Use canonical order if available */
+    smiles_writer_t writer;
+    memset(&writer, 0, sizeof(writer));
+    writer.mol = mol;
+    writer.options = options ? *options : SMILES_OUTPUT_DEFAULT;
     if (mol->canon_order && options && options->canonical) {
-        smiles_writer_set_order(writer, mol->canon_order);
+        writer.atom_order = mol->canon_order;
     }
 
-    cchem_status_t status = smiles_writer_write(writer);
-    if (status != CCHEM_OK) {
-        smiles_writer_free(writer);
+    size_t init_cap = (size_t)mol->num_atoms * 4 + 32;
+    if (init_cap < 64) init_cap = 64;
+    writer.buffer = (char*)malloc(init_cap);
+    if (!writer.buffer) return NULL;
+    writer.buffer_size = init_cap;
+    writer.buffer[0] = '\0';
+
+    bool stack_visited[256];
+    writer.visited = (mol->num_atoms <= 256) ? stack_visited :
+                     (bool*)malloc((size_t)mol->num_atoms * sizeof(bool));
+    if (!writer.visited) {
+        free(writer.buffer);
         return NULL;
     }
 
-    char* result = smiles_writer_get_smiles_copy(writer);
-    smiles_writer_free(writer);
+    cchem_status_t status;
+    if (writer.options.kekulize) {
+        const molecule_t* original = writer.mol;
+        molecule_t* copy = molecule_clone(original);
+        if (!copy) {
+            if (writer.visited != stack_visited) free(writer.visited);
+            free(writer.buffer);
+            return NULL;
+        }
+        status = molecule_kekulize(copy);
+        if (status == CCHEM_OK) {
+            writer.mol = copy;
+            status = write_smiles_internal(&writer, sym_classes);
+            writer.mol = original;
+        }
+        molecule_free(copy);
+    } else {
+        status = write_smiles_internal(&writer, sym_classes);
+    }
 
-    return result;
+    if (writer.visited != stack_visited) free(writer.visited);
+    if (status != CCHEM_OK) {
+        free(writer.buffer);
+        return NULL;
+    }
+    return writer.buffer;
+}
+
+/* High-level function */
+char* molecule_to_smiles(const molecule_t* mol, const smiles_output_options_t* options) {
+    return molecule_to_smiles_with_sym(mol, options, NULL);
 }
 
 char* molecule_to_canonical_smiles_str(const molecule_t* mol) {

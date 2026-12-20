@@ -10,139 +10,14 @@
  */
 
 #include <string.h>
-#include <stdbool.h>
-#include "cchem/utils/descriptors.h"
-#include "cchem/canonicalizer/molecule.h"
-#include "cchem/canonicalizer/atom.h"
-#include "cchem/canonicalizer/bond.h"
-
-/* ============================================================================
- * Distance Matrix Computation (BFS)
- * ============================================================================ */
-
-#define MAX_DIST 8
-#define MAX_AP_ATOMS 256
-
-/* Compute shortest path distances using BFS */
-static void compute_distances(const molecule_t* mol, int dist[MAX_AP_ATOMS][MAX_AP_ATOMS]) {
-    int n = mol->num_atoms < MAX_AP_ATOMS ? mol->num_atoms : MAX_AP_ATOMS;
-
-    /* Initialize with -1 (unreachable) */
-    for (int i = 0; i < n; i++) {
-        for (int j = 0; j < n; j++) {
-            dist[i][j] = (i == j) ? 0 : -1;
-        }
-    }
-
-    /* BFS from each atom */
-    for (int start = 0; start < n; start++) {
-        if (mol->atoms[start].element == ELEM_H) continue;
-
-        int queue[MAX_AP_ATOMS];
-        int front = 0, back = 0;
-        queue[back++] = start;
-
-        while (front < back) {
-            int curr = queue[front++];
-            int curr_dist = dist[start][curr];
-
-            if (curr_dist >= MAX_DIST - 1) continue;
-
-            const atom_t* atom = &mol->atoms[curr];
-            for (int i = 0; i < atom->num_neighbors; i++) {
-                int next = atom->neighbors[i];
-                if (next >= n) continue;
-                if (mol->atoms[next].element == ELEM_H) continue;
-
-                if (dist[start][next] < 0) {
-                    dist[start][next] = curr_dist + 1;
-                    dist[next][start] = curr_dist + 1;
-                    queue[back++] = next;
-                }
-            }
-        }
-    }
-}
-
-/* Atom type classification */
-typedef enum {
-    ATYPE_C = 0,
-    ATYPE_N = 1,
-    ATYPE_O = 2,
-    ATYPE_S = 3,
-    ATYPE_HAL = 4,
-    ATYPE_OTHER = 5,
-    NUM_ATYPES = 6
-} atom_type_t;
-
-static atom_type_t get_atom_type(element_t elem) {
-    switch (elem) {
-        case ELEM_C:  return ATYPE_C;
-        case ELEM_N:  return ATYPE_N;
-        case ELEM_O:  return ATYPE_O;
-        case ELEM_S:  return ATYPE_S;
-        case ELEM_F:
-        case ELEM_Cl:
-        case ELEM_Br:
-        case ELEM_I:  return ATYPE_HAL;
-        default:      return ATYPE_OTHER;
-    }
-}
-
-/* ============================================================================
- * Atom Pair Count Structure
- * ============================================================================ */
-
-/* We'll compute all atom pairs in one pass and cache results */
-typedef struct {
-    int pairs[NUM_ATYPES][NUM_ATYPES][MAX_DIST];  /* [type1][type2][dist] */
-    bool computed;
-} atom_pair_cache_t;
-
-static void compute_atom_pairs(const molecule_t* mol, atom_pair_cache_t* cache) {
-    if (cache->computed) return;
-
-    memset(cache->pairs, 0, sizeof(cache->pairs));
-
-    /* Compute distance matrix */
-    int dist[MAX_AP_ATOMS][MAX_AP_ATOMS];
-    compute_distances(mol, dist);
-
-    int n = mol->num_atoms < MAX_AP_ATOMS ? mol->num_atoms : MAX_AP_ATOMS;
-
-    /* Count pairs */
-    for (int i = 0; i < n; i++) {
-        if (mol->atoms[i].element == ELEM_H) continue;
-        atom_type_t ti = get_atom_type(mol->atoms[i].element);
-
-        for (int j = i + 1; j < n; j++) {
-            if (mol->atoms[j].element == ELEM_H) continue;
-            if (dist[i][j] < 1 || dist[i][j] >= MAX_DIST) continue;
-
-            atom_type_t tj = get_atom_type(mol->atoms[j].element);
-            int d = dist[i][j];
-
-            /* Count both orderings for symmetric access */
-            cache->pairs[ti][tj][d]++;
-            if (ti != tj) {
-                cache->pairs[tj][ti][d]++;
-            }
-        }
-    }
-
-    cache->computed = true;
-}
-
-/* ============================================================================
- * Individual Atom Pair Descriptors
- * ============================================================================ */
+#include "distances.h"
 
 /* Macro to generate pair count functions */
 #define AP_FUNC(name, t1, t2, d) \
 static cchem_status_t name(const molecule_t* mol, descriptor_value_t* value) { \
-    atom_pair_cache_t cache = {0}; \
-    compute_atom_pairs(mol, &cache); \
-    value->i = cache.pairs[t1][t2][d]; \
+    const distance_stats_t* stats = distance_stats(mol); \
+    if (!stats) return CCHEM_ERROR_MEMORY; \
+    value->i = stats->pairs[t1][t2][d]; \
     return CCHEM_OK; \
 }
 
@@ -223,84 +98,41 @@ AP_FUNC(ap_HalHal3, ATYPE_HAL, ATYPE_HAL, 3)
  * ============================================================================ */
 
 /* Total atom pairs at each distance */
-static cchem_status_t ap_total_d1(const molecule_t* mol, descriptor_value_t* value) {
-    atom_pair_cache_t cache = {0};
-    compute_atom_pairs(mol, &cache);
+static cchem_status_t ap_total(const molecule_t* mol, descriptor_value_t* value, int d) {
+    const distance_stats_t* stats = distance_stats(mol);
+    if (!stats) return CCHEM_ERROR_MEMORY;
     int sum = 0;
-    for (int i = 0; i < NUM_ATYPES; i++) {
-        for (int j = i; j < NUM_ATYPES; j++) {
-            sum += cache.pairs[i][j][1];
-        }
-    }
+    for (int i = 0; i < NUM_ATYPES; i++)
+        for (int j = i; j < NUM_ATYPES; j++)
+            sum += stats->pairs[i][j][d];
     value->i = sum;
     return CCHEM_OK;
 }
 
-static cchem_status_t ap_total_d2(const molecule_t* mol, descriptor_value_t* value) {
-    atom_pair_cache_t cache = {0};
-    compute_atom_pairs(mol, &cache);
-    int sum = 0;
-    for (int i = 0; i < NUM_ATYPES; i++) {
-        for (int j = i; j < NUM_ATYPES; j++) {
-            sum += cache.pairs[i][j][2];
-        }
-    }
-    value->i = sum;
-    return CCHEM_OK;
+#define AP_TOTAL(d) \
+static cchem_status_t ap_total_d##d(const molecule_t* mol, descriptor_value_t* value) { \
+    return ap_total(mol, value, d); \
 }
 
-static cchem_status_t ap_total_d3(const molecule_t* mol, descriptor_value_t* value) {
-    atom_pair_cache_t cache = {0};
-    compute_atom_pairs(mol, &cache);
-    int sum = 0;
-    for (int i = 0; i < NUM_ATYPES; i++) {
-        for (int j = i; j < NUM_ATYPES; j++) {
-            sum += cache.pairs[i][j][3];
-        }
-    }
-    value->i = sum;
-    return CCHEM_OK;
-}
-
-static cchem_status_t ap_total_d4(const molecule_t* mol, descriptor_value_t* value) {
-    atom_pair_cache_t cache = {0};
-    compute_atom_pairs(mol, &cache);
-    int sum = 0;
-    for (int i = 0; i < NUM_ATYPES; i++) {
-        for (int j = i; j < NUM_ATYPES; j++) {
-            sum += cache.pairs[i][j][4];
-        }
-    }
-    value->i = sum;
-    return CCHEM_OK;
-}
-
-static cchem_status_t ap_total_d5(const molecule_t* mol, descriptor_value_t* value) {
-    atom_pair_cache_t cache = {0};
-    compute_atom_pairs(mol, &cache);
-    int sum = 0;
-    for (int i = 0; i < NUM_ATYPES; i++) {
-        for (int j = i; j < NUM_ATYPES; j++) {
-            sum += cache.pairs[i][j][5];
-        }
-    }
-    value->i = sum;
-    return CCHEM_OK;
-}
+AP_TOTAL(1)
+AP_TOTAL(2)
+AP_TOTAL(3)
+AP_TOTAL(4)
+AP_TOTAL(5)
 
 /* Heteroatom pairs */
 static cchem_status_t ap_hetero_total(const molecule_t* mol, descriptor_value_t* value) {
-    atom_pair_cache_t cache = {0};
-    compute_atom_pairs(mol, &cache);
+    const distance_stats_t* stats = distance_stats(mol);
+    if (!stats) return CCHEM_ERROR_MEMORY;
     int sum = 0;
     /* Sum N-N, N-O, N-S, O-O, O-S, S-S at all distances */
     for (int d = 1; d < MAX_DIST; d++) {
-        sum += cache.pairs[ATYPE_N][ATYPE_N][d];
-        sum += cache.pairs[ATYPE_N][ATYPE_O][d];
-        sum += cache.pairs[ATYPE_N][ATYPE_S][d];
-        sum += cache.pairs[ATYPE_O][ATYPE_O][d];
-        sum += cache.pairs[ATYPE_O][ATYPE_S][d];
-        sum += cache.pairs[ATYPE_S][ATYPE_S][d];
+        sum += stats->pairs[ATYPE_N][ATYPE_N][d];
+        sum += stats->pairs[ATYPE_N][ATYPE_O][d];
+        sum += stats->pairs[ATYPE_N][ATYPE_S][d];
+        sum += stats->pairs[ATYPE_O][ATYPE_O][d];
+        sum += stats->pairs[ATYPE_O][ATYPE_S][d];
+        sum += stats->pairs[ATYPE_S][ATYPE_S][d];
     }
     value->i = sum;
     return CCHEM_OK;

@@ -46,6 +46,16 @@ void bond_init(bond_t* bond, int atom1, int atom2, bond_type_t type);
 /* Reset bond to default state */
 void bond_reset(bond_t* bond);
 
+/* Ignore direction and ring notation when comparing bond orders. */
+static inline bond_type_t bond_base_type(bond_type_t type) {
+    switch (type) {
+        case BOND_UP: case BOND_DOWN: case BOND_RING_SINGLE: return BOND_SINGLE;
+        case BOND_RING_AROMATIC: return BOND_AROMATIC;
+        case BOND_SINGLE: case BOND_DOUBLE: case BOND_TRIPLE: case BOND_AROMATIC: return type;
+        default: return BOND_NONE;
+    }
+}
+
 /* Get bond order (1, 2, 3, or 1.5 for aromatic) */
 double bond_get_order(const bond_t* bond);
 
@@ -61,7 +71,7 @@ bool bond_contains_atom(const bond_t* bond, int atom_idx);
 /* Get bond type character for SMILES output */
 char bond_to_smiles_char(bond_type_t type);
 
-/* Parse bond type from SMILES character */
+/* Parse a supported SMILES bond character. Returns BOND_NONE otherwise. */
 bond_type_t bond_from_smiles_char(char c);
 
 /* Check if bond type is stereo (UP/DOWN) */

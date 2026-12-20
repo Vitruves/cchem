@@ -224,17 +224,15 @@ static void* thread_pool_worker(void* arg) {
         void* task_arg = pool->tasks[task_id].arg;
         pthread_mutex_unlock(&pool->mutex);
 
-        if (task_id < pool->num_tasks) {
-            /* Execute task with locally copied data */
-            void* result = fn(task_arg);
+        /* Execute task with locally copied data */
+        void* result = fn(task_arg);
 
-            pthread_mutex_lock(&pool->mutex);
-            pool->tasks[task_id].result = result;
-            pool->tasks[task_id].completed = true;
-            atomic_fetch_add(&pool->completed_tasks, 1);  /* Atomic increment */
-            pthread_cond_signal(&pool->task_completed);
-            pthread_mutex_unlock(&pool->mutex);
-        }
+        pthread_mutex_lock(&pool->mutex);
+        pool->tasks[task_id].result = result;
+        pool->tasks[task_id].completed = true;
+        atomic_fetch_add(&pool->completed_tasks, 1);  /* Atomic increment */
+        pthread_cond_signal(&pool->task_completed);
+        pthread_mutex_unlock(&pool->mutex);
     }
 
     return NULL;
@@ -279,7 +277,10 @@ thread_pool_t* thread_pool_create(int num_threads) {
     pool->tasks = calloc(pool->tasks_capacity, sizeof(*pool->tasks));
 
     if (!pool->threads || !pool->thread_active || !pool->tasks) {
-        thread_pool_free(pool);
+        free(pool->threads);
+        free(pool->thread_active);
+        free(pool->tasks);
+        free(pool);
         return NULL;
     }
 
@@ -295,9 +296,11 @@ thread_pool_t* thread_pool_create(int num_threads) {
 
     /* Create worker threads */
     for (int i = 0; i < num_threads; i++) {
-        if (pthread_create(&pool->threads[i], NULL, thread_pool_worker, pool) == 0) {
-            pool->thread_active[i] = true;
+        if (pthread_create(&pool->threads[i], NULL, thread_pool_worker, pool) != 0) {
+            thread_pool_free(pool);
+            return NULL;
         }
+        pool->thread_active[i] = true;
     }
 
     return pool;

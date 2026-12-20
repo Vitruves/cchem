@@ -1,777 +1,341 @@
-/**
- * @file graph.c
- * @brief Graph-based molecular descriptors (igraph-free implementation)
- *
- * Native implementation of graph topology descriptors computed from molecular graphs.
- * All descriptors computed in single batch pass for maximum efficiency.
- * Thread-safe - no external library dependencies.
- *
- * Descriptor categories:
- * - Connectivity: density, degree statistics (permeability, size)
- * - Path-based: diameter, Wiener index (shape, flexibility)
- * - Centrality: betweenness, closeness (metabolic sites)
- * - Clustering: transitivity (ring systems, compactness)
- * - Spectral: eigenvalues (approximated from degree sequence)
- * - ADME-specific: polar centrality, aromatic connectivity
- */
-
-#include "cchem/compat.h"
-#include <string.h>
-#include <stdlib.h>
+/* Graph descriptors on the undirected hydrogen-suppressed graph. */
 #include <math.h>
-#include <stdbool.h>
-#include "cchem/utils/descriptors.h"
-#include "cchem/canonicalizer/molecule.h"
-#include "cchem/canonicalizer/atom.h"
-#include "cchem/canonicalizer/bond.h"
+#include <stdlib.h>
+#include <string.h>
+#include "chemistry.h"
+#include "distances.h"
+#include "fast_linalg.h"
+#include "spectrum.h"
 
 #define NUM_GRAPH_DESCRIPTORS 30
-#define GRAPH_MAX_ATOMS 512
-
-/* Size thresholds for expensive operations */
-#define GRAPH_SIZE_SMALL 30    /* Full computation for small molecules */
-#define GRAPH_SIZE_MEDIUM 60   /* Skip some expensive ops */
-#define GRAPH_SIZE_LARGE 150   /* Use approximations */
-
-/* ============================================================================
- * Graph Statistics Structure
- * ============================================================================ */
 
 typedef struct {
-    /* Basic properties */
-    int n_vertices;
-    int n_edges;
-    double density;
-    int is_connected;
-    int n_components;
-
-    /* Degree statistics */
-    double mean_degree;
-    double max_degree;
-    double degree_variance;
-    double degree_assortativity;
-
-    /* Path-based */
-    double diameter;
-    double radius;
-    double mean_eccentricity;
-    double wiener_index;
-    double mean_path_length;
-
-    /* Centrality */
-    double mean_betweenness;
-    double max_betweenness;
-    double mean_closeness;
-    double max_eigenvector_centrality;
-
-    /* Clustering */
-    double global_clustering;
-    double mean_local_clustering;
-    double transitivity;
-
-    /* Spectral (approximations) */
-    double spectral_radius;
-    double graph_energy;
-    double algebraic_connectivity;
-
-    /* Structural */
-    int cyclomatic_number;
-    int girth;
-    double vertex_connectivity;
-    double edge_connectivity;
-
-    /* ADME-specific */
-    double polar_centrality;
-    double aromatic_connectivity;
-    double branching_index;
-    double peripheral_ratio;
-    double core_ratio;
+    descriptor_value_t values[NUM_GRAPH_DESCRIPTORS];
+    spectral_indices_t spectral;
+    int min_degree, source;
+    bool spectrum_done, connectivity_done;
 } graph_stats_t;
 
-/* ============================================================================
- * Helper Functions
- * ============================================================================ */
+/* A unit edge and its residual reverse edge occupy consecutive slots.
+ * Split each vertex into in/out nodes. The capacity between them is one
+ * for vertex cuts, and at least the minimum degree for edge cuts. */
+typedef struct { int to, next, capacity; } arc_t;
+typedef struct { int first, previous, queue; } node_t;
+typedef struct {
+    node_t* nodes;
+    arc_t* arcs;
+    int size, used;
+} network_t;
 
-static int get_heavy_degree(const molecule_t* mol, int atom_idx) {
-    const atom_t* atom = &mol->atoms[atom_idx];
-    int degree = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element != ELEM_H) {
-            degree++;
-        }
-    }
-    return degree;
+static void add_arc(network_t* g, int from, int to) {
+    g->arcs[g->used] = (arc_t){to, g->nodes[from].first, 1};
+    g->nodes[from].first = g->used++;
+    g->arcs[g->used] = (arc_t){from, g->nodes[to].first, 0};
+    g->nodes[to].first = g->used++;
 }
 
-static int count_heavy_atoms(const molecule_t* mol) {
-    int count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) count++;
+/* Menger's theorem: count disjoint paths. Stop at the best known cut. */
+static int local_cut(network_t* g, int src, int dst, int bound, bool vertices) {
+    node_t* v = g->nodes;
+    arc_t* a = g->arcs;
+    for (int i = 0; i < g->used; i += 2) {
+        a[i].capacity = !vertices && i < g->size ? bound : 1;
+        a[i+1].capacity = 0;
     }
-    return count;
-}
-
-static int count_heavy_bonds(const molecule_t* mol) {
-    int count = 0;
-    for (int i = 0; i < mol->num_bonds; i++) {
-        if (mol->atoms[mol->bonds[i].atom1].element != ELEM_H &&
-            mol->atoms[mol->bonds[i].atom2].element != ELEM_H) {
-            count++;
-        }
-    }
-    return count;
-}
-
-static bool is_polar_heavy(element_t elem) {
-    return elem == ELEM_N || elem == ELEM_O || elem == ELEM_S ||
-           elem == ELEM_P || elem == ELEM_F || elem == ELEM_Cl ||
-           elem == ELEM_Br || elem == ELEM_I;
-}
-
-/* ============================================================================
- * BFS-based Distance Computation
- * ============================================================================ */
-
-/* Compute shortest distances from a source atom to all others (heavy atoms only) */
-static void bfs_distances(const molecule_t* mol, int source, int* dist) {
-    int queue[GRAPH_MAX_ATOMS];
-    int head = 0, tail = 0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        dist[i] = -1;
-    }
-
-    if (mol->atoms[source].element == ELEM_H) return;
-
-    dist[source] = 0;
-    queue[tail++] = source;
-
-    while (head < tail) {
-        int curr = queue[head++];
-        const atom_t* atom = &mol->atoms[curr];
-
-        for (int i = 0; i < atom->num_neighbors; i++) {
-            int nb = atom->neighbors[i];
-            if (mol->atoms[nb].element == ELEM_H) continue;
-            if (dist[nb] < 0) {
-                dist[nb] = dist[curr] + 1;
-                queue[tail++] = nb;
+    int start = 2*src + 1, end = 2*dst, flow = 0;
+    while (flow < bound) {
+        for (int i = 0; i < g->size; i++) v[i].previous = -1;
+        v[start].previous = -2;
+        v[0].queue = start;
+        int tail = 1;
+        for (int h = 0; h < tail && v[end].previous == -1; h++) {
+            int u = v[h].queue;
+            for (int k = v[u].first; k != -1; k = a[k].next) {
+                int w = a[k].to;
+                if (!a[k].capacity || v[w].previous != -1) continue;
+                v[w].previous = k;
+                v[tail++].queue = w;
             }
         }
-    }
-}
-
-/* Compute eccentricity (max distance to any other vertex) */
-static int compute_eccentricity(const int* dist, int n, int* sum_out) {
-    int max_dist = 0;
-    int sum = 0;
-    for (int i = 0; i < n; i++) {
-        if (dist[i] > 0) {
-            sum += dist[i];
-            if (dist[i] > max_dist) max_dist = dist[i];
+        if (v[end].previous < 0) break;
+        for (int u = end; u != start; ) {
+            int k = v[u].previous;
+            a[k].capacity--;
+            a[k ^ 1].capacity++;
+            u = a[k ^ 1].to;
         }
+        flow++;
     }
-    if (sum_out) *sum_out = sum;
-    return max_dist;
+    return flow;
 }
 
-/* ============================================================================
- * Connected Components (using molecule's fragment finder)
- * ============================================================================ */
-
-static int count_heavy_components(const molecule_t* mol) {
-    /* Use molecule's fragment info if available */
-    if (mol->fragment_ids && mol->num_fragments > 0) {
-        /* Count fragments that contain heavy atoms */
-        bool has_heavy[64] = {false};
-        for (int i = 0; i < mol->num_atoms && mol->num_fragments < 64; i++) {
-            if (mol->atoms[i].element != ELEM_H && mol->fragment_ids[i] >= 0) {
-                has_heavy[mol->fragment_ids[i]] = true;
+static bool connectivity(const molecule_t* mol, graph_stats_t* s) {
+    int vertex = s->values[1].i ? s->min_degree : 0;
+    int edge = vertex;
+    if (vertex > 1) {
+        int n = mol->num_atoms;
+        network_t g = {.size = 2*n};
+        g.nodes = malloc(g.size * sizeof(*g.nodes));
+        g.arcs = malloc((g.size + 4 * mol->num_bonds) * sizeof(*g.arcs));
+        if (!g.nodes || !g.arcs) {
+            free(g.nodes);
+            free(g.arcs);
+            return false;
+        }
+        for (int i = 0; i < g.size; i++) g.nodes[i].first = -1;
+        for (int i = 0; i < n; i++) add_arc(&g, 2*i, 2*i+1);
+        for (int i = 0; i < mol->num_bonds; i++) {
+            int u = mol->bonds[i].atom1, v = mol->bonds[i].atom2;
+            if (mol->atoms[u].element == ELEM_H || mol->atoms[v].element == ELEM_H) continue;
+            add_arc(&g, 2*u+1, 2*v);
+            add_arc(&g, 2*v+1, 2*u);
+        }
+        /* A vertex cut below delta either separates the root from a
+         * non-neighbor, or removes it and separates two of its neighbors. */
+        int r = s->source;
+        const atom_t* root = &mol->atoms[r];
+        for (int i = 0; i < n && vertex > 1; i++)
+            if (i != r && mol->atoms[i].element != ELEM_H && molecule_get_bond_index(mol, r, i) < 0)
+                vertex = local_cut(&g, r, i, vertex, true);
+        for (int i = 0; i < root->num_neighbors && vertex > 1; i++) {
+            int u = root->neighbors[i];
+            if (mol->atoms[u].element == ELEM_H) continue;
+            for (int j = 0; j < i; j++) {
+                int v = root->neighbors[j];
+                if (mol->atoms[v].element != ELEM_H && molecule_get_bond_index(mol, u, v) < 0)
+                    vertex = local_cut(&g, u, v, vertex, true);
             }
         }
-        int count = 0;
-        for (int i = 0; i < mol->num_fragments && i < 64; i++) {
-            if (has_heavy[i]) count++;
-        }
-        return count > 0 ? count : 1;
+        /* The global edge cut separates a fixed root from some vertex,
+         * and cannot be smaller than the global vertex cut. */
+        for (int i = 0; i < n && edge > vertex; i++)
+            if (i != r && mol->atoms[i].element != ELEM_H)
+                edge = local_cut(&g, r, i, edge, false);
+        free(g.nodes);
+        free(g.arcs);
     }
-
-    /* Fallback: BFS to count components */
-    if (mol->num_atoms > GRAPH_MAX_ATOMS) return 1;
-
-    bool visited[GRAPH_MAX_ATOMS] = {false};
-    int queue[GRAPH_MAX_ATOMS];
-    int components = 0;
-
-    for (int start = 0; start < mol->num_atoms; start++) {
-        if (mol->atoms[start].element == ELEM_H || visited[start]) continue;
-
-        components++;
-        int head = 0, tail = 0;
-        queue[tail++] = start;
-        visited[start] = true;
-
-        while (head < tail) {
-            int curr = queue[head++];
-            const atom_t* atom = &mol->atoms[curr];
-
-            for (int i = 0; i < atom->num_neighbors; i++) {
-                int nb = atom->neighbors[i];
-                if (mol->atoms[nb].element == ELEM_H || visited[nb]) continue;
-                visited[nb] = true;
-                queue[tail++] = nb;
-            }
-        }
-    }
-
-    return components > 0 ? components : 1;
+    s->values[27].d = vertex;
+    s->values[28].d = edge;
+    s->connectivity_done = true;
+    return true;
 }
 
-/* ============================================================================
- * Betweenness Centrality (Brandes Algorithm - O(VE))
- * ============================================================================ */
-
-static void compute_betweenness(const molecule_t* mol, double* betweenness,
-                                 int* heavy_indices, int n_heavy) {
-    if (n_heavy < 2 || n_heavy > GRAPH_MAX_ATOMS) return;
-
-    memset(betweenness, 0, n_heavy * sizeof(double));
-
-    /* Temporary arrays */
-    int dist[GRAPH_MAX_ATOMS];
-    double sigma[GRAPH_MAX_ATOMS];      /* Number of shortest paths */
-    double delta[GRAPH_MAX_ATOMS];      /* Dependency */
-    int pred[GRAPH_MAX_ATOMS][16];      /* Predecessors (max 16 per node) */
-    int n_pred[GRAPH_MAX_ATOMS];
-    int queue[GRAPH_MAX_ATOMS];
-    int stack[GRAPH_MAX_ATOMS];
-
-    /* Map from atom index to heavy index (only zero what we need) */
-    int atom_to_heavy[GRAPH_MAX_ATOMS];
-    for (int i = 0; i < mol->num_atoms; i++) {
-        atom_to_heavy[i] = -1;
+/* Diagonalize L per component using fast_graph_t CSR. */
+static bool laplacian_disconnected(const fast_graph_t* g, graph_stats_t* s) {
+    spectral_indices_t* indices = &s->spectral;
+    double mean = s->values[5].d;
+    int n = g->n;
+    int stack_loc[128];
+    int* loc = (n <= 128) ? stack_loc : malloc((size_t)n * sizeof(int));
+    double* mat = malloc(((size_t)n * (size_t)n + (size_t)n) * sizeof(double));
+    if (!loc || !mat) {
+        if (loc && loc != stack_loc) free(loc);
+        free(mat);
+        return false;
     }
-    for (int i = 0; i < n_heavy; i++) {
-        atom_to_heavy[heavy_indices[i]] = i;
-    }
-
-    /* BFS from each source */
-    for (int si = 0; si < n_heavy; si++) {
-        int s = heavy_indices[si];
-
-        /* Initialize */
-        for (int i = 0; i < mol->num_atoms; i++) {
-            dist[i] = -1;
-            sigma[i] = 0.0;
-            delta[i] = 0.0;
-            n_pred[i] = 0;
+    double* eig = mat + (size_t)n * (size_t)n;
+    bool ok = true;
+    for (int c = 0; ok && c < g->num_comps; c++) {
+        int c0 = g->comp_off[c], c1 = g->comp_off[c + 1];
+        int cn = c1 - c0;
+        indices->laplacian_energy += mean;
+        if (cn == 1) continue;
+        memset(mat, 0, (size_t)cn * (size_t)cn * sizeof(double));
+        for (int k = 0; k < cn; k++) loc[g->comp_nodes[c0 + k]] = k;
+        for (int k = 0; k < cn; k++) {
+            int u = g->comp_nodes[c0 + k];
+            mat[(size_t)k * (size_t)cn + (size_t)k] = (double)g->deg[u];
+            for (int e = g->adj_off[u]; e < g->adj_off[u + 1]; e++) {
+                int lk = loc[g->adj_to[e]];
+                if (lk > k) mat[(size_t)k * (size_t)cn + (size_t)lk] = -1.0;
+            }
         }
+        ok = fast_symmetric_eigenvalues(mat, cn, eig) == CCHEM_OK && eig[1] > 0.0;
+        if (!ok) break;
+        indices->log_trees -= log((double)cn);
+        for (int i = 1; i < cn; i++) {
+            indices->kirchhoff += (double)cn / eig[i];
+            indices->log_trees += log(eig[i]);
+            indices->laplacian_energy += fabs(eig[i] - mean);
+        }
+    }
+    if (loc != stack_loc) free(loc);
+    free(mat);
+    if (fabs(indices->log_trees) < 1e-10) indices->log_trees = 0;
+    return ok;
+}
 
-        dist[s] = 0;
-        sigma[s] = 1.0;
+static bool spectrum(const molecule_t* mol, graph_stats_t* s) {
+    int n = (int)s->values[3].i;
+    descriptor_value_t* v = s->values;
+    spectral_indices_t* indices = &s->spectral;
+    if (n > MAX_SPECTRUM_ATOMS) {
+        v[17].d = v[22].d = v[23].d = v[24].d = NAN;
+        *indices = (spectral_indices_t){NAN, NAN, NAN, NAN, NAN, NAN};
+    } else if (n) {
+        fast_graph_t* g = fast_graph_get(mol);
+        if (!g) return false;
 
-        int head = 0, tail = 0, stack_top = 0;
-        queue[tail++] = s;
-
-        /* BFS */
-        while (head < tail) {
-            int v = queue[head++];
-            stack[stack_top++] = v;
-
-            const atom_t* atom = &mol->atoms[v];
-            for (int i = 0; i < atom->num_neighbors; i++) {
-                int w = atom->neighbors[i];
-                if (mol->atoms[w].element == ELEM_H) continue;
-
-                /* First visit */
-                if (dist[w] < 0) {
-                    dist[w] = dist[v] + 1;
-                    queue[tail++] = w;
-                }
-
-                /* Shortest path via v */
-                if (dist[w] == dist[v] + 1) {
-                    sigma[w] += sigma[v];
-                    if (n_pred[w] < 16) {
-                        pred[w][n_pred[w]++] = v;
-                    }
+        if (g->num_comps == 1) {
+            /* Solve (A, L) simultaneously via 2-lane SoA NEON Householder,
+             * caching g->adj_eig for qsar_classic at the same time! */
+            double stack_leig[128];
+            double* leig = (n <= 128) ? stack_leig : malloc((size_t)n * sizeof(double));
+            if (!leig) return false;
+            bool ok = fast_graph_ensure_adj_and_lap_eig(g, leig);
+            if (!ok || (n > 1 && leig[1] <= 0.0)) {
+                if (leig != stack_leig) free(leig);
+                return false;
+            }
+            double mean = v[5].d;
+            indices->laplacian_energy += mean;
+            if (n > 1) {
+                v[24].d = leig[1];
+                indices->log_trees -= log((double)n);
+                for (int i = 1; i < n; i++) {
+                    indices->kirchhoff += (double)n / leig[i];
+                    indices->log_trees += log(leig[i]);
+                    indices->laplacian_energy += fabs(leig[i] - mean);
                 }
             }
+            if (leig != stack_leig) free(leig);
+            if (fabs(indices->log_trees) < 1e-10) indices->log_trees = 0;
+        } else {
+            if (!fast_graph_ensure_adj_eig(g)) return false;
+            if (!laplacian_disconnected(g, s)) return false;
         }
 
-        /* Accumulation (back-propagation) */
-        while (stack_top > 0) {
-            int w = stack[--stack_top];
-            for (int i = 0; i < n_pred[w]; i++) {
-                int v = pred[w][i];
-                if (sigma[w] > 0) {
-                    delta[v] += (sigma[v] / sigma[w]) * (1.0 + delta[w]);
-                }
-            }
-            if (w != s) {
-                int hi = atom_to_heavy[w];
-                if (hi >= 0) {
-                    betweenness[hi] += delta[w];
-                }
-            }
+        const double* eig = g->adj_eig;
+        v[22].d = eig[n - 1];
+        if (n > 1) indices->gap = eig[n - 1] - eig[n - 2];
+        double even = 0.0;
+        for (int i = 0; i < n; i++) {
+            v[23].d += fabs(eig[i]);
+            indices->estrada += exp(eig[i]);
+            even += cosh(eig[i]);
         }
-    }
+        indices->bipartivity = fmin(1.0, even / indices->estrada);
 
-    /* Normalize (undirected graph: each pair counted twice) */
-    for (int i = 0; i < n_heavy; i++) {
-        betweenness[i] /= 2.0;
+        if (!fast_graph_ensure_adj_vec(g)) return false;
+        for (int i = 0; i < n; i++)
+            v[17].d = fmax(v[17].d, fabs(g->adj_vec[i]));
     }
+    s->spectrum_done = true;
+    return true;
 }
 
-/* ============================================================================
- * Clustering Coefficient (Triangle Counting)
- * ============================================================================ */
-
-static double compute_global_clustering(const molecule_t* mol, int n_heavy) {
-    if (n_heavy < 3) return 0.0;
-
-    int64_t triangles = 0;
-    int64_t triplets = 0;
-
+static bool graph_summary(const molecule_t* mol, graph_stats_t* s) {
+    memset(s, 0, sizeof(*s));
+    const distance_stats_t* paths = distance_stats(mol);
+    if (!paths) return false;
+    int n = 0, max_degree = 0, branches = 0;
+    double sum = 0, squares = 0, cubes = 0, products = 0;
+    double closed = 0, triples = 0, local = 0;
+    s->min_degree = MAX_NEIGHBORS + 1;
     for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element == ELEM_H) continue;
-        const atom_t* atom = &mol->atoms[i];
-
-        /* Get heavy neighbors */
-        int neighbors[16];
-        int n_neighbors = 0;
-        for (int j = 0; j < atom->num_neighbors && n_neighbors < 16; j++) {
-            int nb = atom->neighbors[j];
-            if (mol->atoms[nb].element != ELEM_H) {
-                neighbors[n_neighbors++] = nb;
+        const atom_t* a = &mol->atoms[i];
+        if (a->element == ELEM_H) continue;
+        int d = heavy_degree(mol, a);
+        n++;
+        sum += d;
+        squares += d*d;
+        cubes += d*d*d;
+        if (d >= 3) branches++;
+        if (d > max_degree) max_degree = d;
+        if (d < s->min_degree) {
+            s->min_degree = d;
+            s->source = i;
+        }
+        int triangles = 0;
+        for (int k = 0; k < a->num_neighbors; k++) {
+            int u = a->neighbors[k];
+            if (mol->atoms[u].element == ELEM_H) continue;
+            products += d * heavy_degree(mol, &mol->atoms[u]);
+            for (int l = 0; l < k; l++) {
+                int w = a->neighbors[l];
+                if (mol->atoms[w].element != ELEM_H && molecule_get_bond_index(mol, u, w) >= 0)
+                    triangles++;
             }
         }
-
-        /* Count triplets centered at i */
-        int k = n_neighbors;
-        if (k >= 2) {
-            triplets += (int64_t)k * (k - 1) / 2;
-        }
-
-        /* Count triangles (edges between neighbors) */
-        for (int a = 0; a < n_neighbors; a++) {
-            for (int b = a + 1; b < n_neighbors; b++) {
-                /* Check if neighbors[a] and neighbors[b] are connected */
-                const atom_t* na = &mol->atoms[neighbors[a]];
-                for (int c = 0; c < na->num_neighbors; c++) {
-                    if (na->neighbors[c] == neighbors[b]) {
-                        triangles++;
-                        break;
-                    }
-                }
-            }
-        }
+        closed += triangles;
+        triples += d * (d - 1) / 2;
+        if (d > 1) local += 2.0 * triangles / (d * (d - 1));
     }
-
-    /* Each triangle counted 3 times */
-    if (triplets == 0) return 0.0;
-    return (double)(triangles / 3) / triplets * 3.0;
+    if (!n) return true;
+    int edges = (int)sum / 2;
+    descriptor_value_t* v = s->values;
+    v[0].d = n > 1 ? sum / (n * (n - 1)) : 0;
+    v[1].i = paths->components == 1;
+    v[2].i = paths->components;
+    v[3].i = n;
+    v[4].i = edges;
+    v[5].d = sum / n;
+    v[6].d = max_degree;
+    v[7].d = fmax(0.0, squares / n - v[5].d * v[5].d);
+    /* Pearson correlation over both directions of every bond. */
+    double denom = sum * cubes - squares * squares;
+    v[8].d = denom ? (sum * products - squares * squares) / denom : 0;
+    v[9].d = paths->diameter;
+    v[10].d = paths->radius;
+    v[11].d = paths->mean_eccentricity;
+    v[12].d = (double)paths->wiener;
+    v[13].d = paths->average;
+    v[14].d = paths->mean_betweenness;
+    v[15].d = paths->max_betweenness;
+    v[16].d = paths->mean_closeness;
+    v[18].d = paths->polar_betweenness;
+    v[19].d = v[21].d = triples ? closed / triples : 0;
+    v[20].d = local / n;
+    v[25].i = edges - n + paths->components;
+    v[26].i = paths->girth;
+    v[29].d = (double)branches / n;
+    return true;
 }
-
-static void compute_local_clustering(const molecule_t* mol, double* local_cc, int n) {
-    for (int i = 0; i < n; i++) local_cc[i] = 0.0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element == ELEM_H) continue;
-        const atom_t* atom = &mol->atoms[i];
-
-        /* Get heavy neighbors */
-        int neighbors[16];
-        int k = 0;
-        for (int j = 0; j < atom->num_neighbors && k < 16; j++) {
-            int nb = atom->neighbors[j];
-            if (mol->atoms[nb].element != ELEM_H) {
-                neighbors[k++] = nb;
-            }
-        }
-
-        if (k < 2) {
-            local_cc[i] = 0.0;
-            continue;
-        }
-
-        /* Count edges between neighbors */
-        int edges = 0;
-        for (int a = 0; a < k; a++) {
-            for (int b = a + 1; b < k; b++) {
-                const atom_t* na = &mol->atoms[neighbors[a]];
-                for (int c = 0; c < na->num_neighbors; c++) {
-                    if (na->neighbors[c] == neighbors[b]) {
-                        edges++;
-                        break;
-                    }
-                }
-            }
-        }
-
-        int possible = k * (k - 1) / 2;
-        local_cc[i] = (possible > 0) ? (double)edges / possible : 0.0;
-    }
-}
-
-/* ============================================================================
- * Girth (Shortest Cycle) - BFS from each vertex
- * ============================================================================ */
-
-static int compute_girth(const molecule_t* mol, int n_heavy) {
-    if (n_heavy < 3) return 0;
-
-    int min_girth = n_heavy + 1;  /* Start with impossible value */
-    int dist[GRAPH_MAX_ATOMS];
-    int parent[GRAPH_MAX_ATOMS];
-    int queue[GRAPH_MAX_ATOMS];
-
-    for (int start = 0; start < mol->num_atoms; start++) {
-        if (mol->atoms[start].element == ELEM_H) continue;
-
-        for (int i = 0; i < mol->num_atoms; i++) {
-            dist[i] = -1;
-            parent[i] = -1;
-        }
-
-        dist[start] = 0;
-        int head = 0, tail = 0;
-        queue[tail++] = start;
-
-        while (head < tail) {
-            int v = queue[head++];
-            const atom_t* atom = &mol->atoms[v];
-
-            for (int i = 0; i < atom->num_neighbors; i++) {
-                int w = atom->neighbors[i];
-                if (mol->atoms[w].element == ELEM_H) continue;
-
-                if (dist[w] < 0) {
-                    dist[w] = dist[v] + 1;
-                    parent[w] = v;
-                    queue[tail++] = w;
-                } else if (parent[v] != w && parent[w] != v) {
-                    /* Found a cycle */
-                    int cycle_len = dist[v] + dist[w] + 1;
-                    if (cycle_len < min_girth) {
-                        min_girth = cycle_len;
-                    }
-                }
-            }
-        }
-    }
-
-    return (min_girth <= n_heavy) ? min_girth : 0;
-}
-
-/* ============================================================================
- * Batch Computation - All Graph Descriptors
- * ============================================================================ */
-
-static void collect_graph_stats(const molecule_t* mol, graph_stats_t* s) {
-    memset(s, 0, sizeof(graph_stats_t));
-
-    int n_heavy = count_heavy_atoms(mol);
-    int n_edges = count_heavy_bonds(mol);
-
-    if (n_heavy < 2 || n_heavy > GRAPH_MAX_ATOMS) {
-        s->is_connected = 1;
-        s->n_vertices = n_heavy;
-        s->n_components = 1;
-        return;
-    }
-
-    s->n_vertices = n_heavy;
-    s->n_edges = n_edges;
-
-    /* === Basic Properties === */
-    s->density = (n_heavy > 1) ? (double)(2 * n_edges) / (n_heavy * (n_heavy - 1)) : 0.0;
-    s->n_components = count_heavy_components(mol);
-    s->is_connected = (s->n_components == 1) ? 1 : 0;
-
-    /* === Degree Statistics === */
-    int heavy_indices[GRAPH_MAX_ATOMS];
-    int hi = 0;
-    double deg_sum = 0, deg_sq_sum = 0;
-    int max_deg = 0;
-    int branch_points = 0, peripheral = 0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element == ELEM_H) continue;
-
-        int d = get_heavy_degree(mol, i);
-        heavy_indices[hi] = i;
-        hi++;
-
-        deg_sum += d;
-        deg_sq_sum += d * d;
-        if (d > max_deg) max_deg = d;
-        if (d >= 3) branch_points++;
-        if (d == 1) peripheral++;
-    }
-
-    s->mean_degree = deg_sum / n_heavy;
-    s->max_degree = max_deg;
-    s->degree_variance = (deg_sq_sum / n_heavy) - (s->mean_degree * s->mean_degree);
-    s->branching_index = (double)branch_points / n_heavy;
-    s->peripheral_ratio = (double)peripheral / n_heavy;
-    s->core_ratio = s->branching_index;
-
-    /* Degree assortativity: correlation of degrees at bond endpoints */
-    if (n_edges > 0 && n_heavy <= GRAPH_SIZE_MEDIUM) {
-        double sum_prod = 0, sum_d1 = 0, sum_d2 = 0, sum_sq1 = 0, sum_sq2 = 0;
-        int edge_count = 0;
-
-        for (int b = 0; b < mol->num_bonds; b++) {
-            int a1 = mol->bonds[b].atom1;
-            int a2 = mol->bonds[b].atom2;
-            if (mol->atoms[a1].element == ELEM_H || mol->atoms[a2].element == ELEM_H) continue;
-
-            int d1 = get_heavy_degree(mol, a1);
-            int d2 = get_heavy_degree(mol, a2);
-            sum_prod += d1 * d2;
-            sum_d1 += d1;
-            sum_d2 += d2;
-            sum_sq1 += d1 * d1;
-            sum_sq2 += d2 * d2;
-            edge_count++;
-        }
-
-        if (edge_count > 0) {
-            double mean1 = sum_d1 / edge_count;
-            double mean2 = sum_d2 / edge_count;
-            double var1 = sum_sq1 / edge_count - mean1 * mean1;
-            double var2 = sum_sq2 / edge_count - mean2 * mean2;
-            double cov = sum_prod / edge_count - mean1 * mean2;
-
-            if (var1 > 0 && var2 > 0) {
-                s->degree_assortativity = cov / sqrt(var1 * var2);
-            }
-        }
-    }
-
-    /* === Path-based Descriptors (BFS) === */
-    if (s->is_connected && n_heavy <= GRAPH_SIZE_MEDIUM) {
-        int dist[GRAPH_MAX_ATOMS];
-        double ecc_sum = 0;
-        int ecc_max = 0, ecc_min = n_heavy;
-        double path_sum = 0;
-        int path_count = 0;
-
-        for (int i = 0; i < n_heavy; i++) {
-            int src = heavy_indices[i];
-            bfs_distances(mol, src, dist);
-
-            int dist_sum;
-            int ecc = compute_eccentricity(dist, mol->num_atoms, &dist_sum);
-
-            ecc_sum += ecc;
-            if (ecc > ecc_max) ecc_max = ecc;
-            if (ecc < ecc_min && ecc > 0) ecc_min = ecc;
-
-            path_sum += dist_sum;
-            for (int j = 0; j < mol->num_atoms; j++) {
-                if (dist[j] > 0) path_count++;
-            }
-        }
-
-        s->diameter = ecc_max;
-        s->radius = (ecc_min < n_heavy) ? ecc_min : 0;
-        s->mean_eccentricity = ecc_sum / n_heavy;
-        s->wiener_index = path_sum / 2;  /* Each pair counted twice */
-        s->mean_path_length = (path_count > 0) ? path_sum / path_count : 0;
-    } else if (s->is_connected) {
-        /* Approximations for large graphs */
-        s->diameter = 2.0 + log((double)n_heavy) / log(s->mean_degree + 1);
-        s->radius = s->diameter / 2.0;
-        s->mean_eccentricity = (s->diameter + s->radius) / 2.0;
-        s->wiener_index = s->mean_eccentricity * n_heavy * (n_heavy - 1) / 4.0;
-        s->mean_path_length = s->mean_eccentricity / 2.0;
-    }
-
-    /* === Centrality Measures === */
-    if (n_heavy <= GRAPH_SIZE_SMALL) {
-        double betweenness[GRAPH_MAX_ATOMS];
-        compute_betweenness(mol, betweenness, heavy_indices, n_heavy);
-
-        double bw_sum = 0, bw_max = 0;
-        double polar_bw_sum = 0;
-        int polar_count = 0;
-
-        for (int i = 0; i < n_heavy; i++) {
-            bw_sum += betweenness[i];
-            if (betweenness[i] > bw_max) bw_max = betweenness[i];
-
-            int atom_idx = heavy_indices[i];
-            if (is_polar_heavy(mol->atoms[atom_idx].element)) {
-                polar_bw_sum += betweenness[i];
-                polar_count++;
-            }
-        }
-
-        s->mean_betweenness = bw_sum / n_heavy;
-        s->max_betweenness = bw_max;
-        s->polar_centrality = (polar_count > 0) ? polar_bw_sum / polar_count : 0;
-
-        /* Closeness: 1 / mean_distance */
-        if (s->mean_path_length > 0) {
-            s->mean_closeness = 1.0 / s->mean_path_length;
-        }
-    } else {
-        /* Approximations */
-        s->max_betweenness = (n_heavy - 1) * (n_heavy - 2) * s->max_degree / (2.0 * s->mean_degree * n_heavy);
-        s->mean_betweenness = s->max_betweenness * s->mean_degree / s->max_degree;
-        s->mean_closeness = (s->mean_path_length > 0) ? 1.0 / s->mean_path_length : 0;
-
-        /* Polar centrality approximation */
-        double polar_deg_sum = 0;
-        int polar_count = 0;
-        for (int i = 0; i < mol->num_atoms; i++) {
-            if (is_polar_heavy(mol->atoms[i].element)) {
-                polar_deg_sum += get_heavy_degree(mol, i);
-                polar_count++;
-            }
-        }
-        double polar_mean_deg = (polar_count > 0) ? polar_deg_sum / polar_count : 0;
-        s->polar_centrality = s->mean_betweenness * polar_mean_deg / (s->mean_degree + 0.001);
-    }
-
-    /* Max eigenvector centrality approximation */
-    s->max_eigenvector_centrality = (n_edges > 0) ? s->max_degree / sqrt(2.0 * n_edges) : 0;
-
-    /* === Clustering === */
-    s->global_clustering = compute_global_clustering(mol, n_heavy);
-    s->transitivity = s->global_clustering;
-
-    if (n_heavy <= GRAPH_SIZE_MEDIUM) {
-        double local_cc[GRAPH_MAX_ATOMS];
-        compute_local_clustering(mol, local_cc, mol->num_atoms);
-
-        double lc_sum = 0;
-        int lc_count = 0;
-        for (int i = 0; i < mol->num_atoms; i++) {
-            if (mol->atoms[i].element == ELEM_H) continue;
-            lc_sum += local_cc[i];
-            lc_count++;
-        }
-        s->mean_local_clustering = (lc_count > 0) ? lc_sum / lc_count : 0;
-    } else {
-        s->mean_local_clustering = s->global_clustering;
-    }
-
-    /* === Spectral Properties (degree-based approximations) === */
-    s->spectral_radius = sqrt(s->max_degree * s->mean_degree);
-    s->graph_energy = sqrt(2.0 * n_edges * n_heavy);
-    if (s->is_connected && s->diameter > 0) {
-        s->algebraic_connectivity = 4.0 / (n_heavy * s->diameter);
-    }
-
-    /* === Structural Properties === */
-    s->cyclomatic_number = n_edges - n_heavy + s->n_components;
-
-    if (n_heavy <= GRAPH_SIZE_SMALL && s->cyclomatic_number > 0) {
-        s->girth = compute_girth(mol, n_heavy);
-    } else if (s->cyclomatic_number > 0) {
-        s->girth = 5;  /* Typical for drug-like molecules */
-    }
-
-    /* Vertex/edge connectivity approximation */
-    if (s->is_connected) {
-        s->vertex_connectivity = (s->peripheral_ratio > 0.3) ? 1.0 : 2.0;
-        s->edge_connectivity = s->vertex_connectivity;
-    }
-
-    /* === ADME-Specific === */
-    int aromatic_count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H && mol->atoms[i].aromatic) {
-            aromatic_count++;
-        }
-    }
-    s->aromatic_connectivity = (n_heavy > 0) ? (double)aromatic_count / n_heavy : 0;
-}
-
-/* ============================================================================
- * Batch Computation Export
- * ============================================================================ */
 
 int descriptors_compute_graph_all(const molecule_t* mol, descriptor_value_t* values) {
-    if (!mol || !values) return -1;
-
     graph_stats_t s;
-    collect_graph_stats(mol, &s);
-
-    int idx = 0;
-
-    /* Basic properties (1-5) */
-    values[idx++].d = s.density;                    /* GraphDensity */
-    values[idx++].i = s.is_connected;               /* IsConnected */
-    values[idx++].i = s.n_components;               /* ComponentCount */
-    values[idx++].i = s.n_vertices;                 /* GraphVertexCount */
-    values[idx++].i = s.n_edges;                    /* GraphEdgeCount */
-
-    /* Degree statistics (6-9) */
-    values[idx++].d = s.mean_degree;                /* GraphMeanDegree */
-    values[idx++].d = s.max_degree;                 /* GraphMaxDegree */
-    values[idx++].d = s.degree_variance;            /* GraphDegreeVariance */
-    values[idx++].d = s.degree_assortativity;       /* DegreeAssortativity */
-
-    /* Path-based (10-14) */
-    values[idx++].d = s.diameter;                   /* GraphDiameter */
-    values[idx++].d = s.radius;                     /* GraphRadius */
-    values[idx++].d = s.mean_eccentricity;          /* MeanEccentricity */
-    values[idx++].d = s.wiener_index;               /* GraphWienerIndex */
-    values[idx++].d = s.mean_path_length;           /* GraphMeanPathLength */
-
-    /* Centrality (15-19) */
-    values[idx++].d = s.mean_betweenness;           /* MeanBetweenness */
-    values[idx++].d = s.max_betweenness;            /* MaxBetweenness */
-    values[idx++].d = s.mean_closeness;             /* MeanCloseness */
-    values[idx++].d = s.max_eigenvector_centrality; /* MaxEigenvectorCentrality */
-    values[idx++].d = s.polar_centrality;           /* PolarAtomCentrality */
-
-    /* Clustering (20-22) */
-    values[idx++].d = s.global_clustering;          /* GlobalClustering */
-    values[idx++].d = s.mean_local_clustering;      /* MeanLocalClustering */
-    values[idx++].d = s.transitivity;               /* GraphTransitivity */
-
-    /* Spectral (23-25) */
-    values[idx++].d = s.spectral_radius;            /* SpectralRadius */
-    values[idx++].d = s.graph_energy;               /* GraphEnergy */
-    values[idx++].d = s.algebraic_connectivity;     /* AlgebraicConnectivity */
-
-    /* Structural (26-29) */
-    values[idx++].i = s.cyclomatic_number;          /* CyclomaticNumber */
-    values[idx++].i = s.girth;                      /* GraphGirth */
-    values[idx++].d = s.vertex_connectivity;        /* VertexConnectivity */
-    values[idx++].d = s.edge_connectivity;          /* EdgeConnectivity */
-
-    /* ADME-specific (30) */
-    values[idx++].d = s.branching_index;            /* BranchingIndex */
-
-    return idx;
+    if (!mol || !values || !graph_summary(mol, &s) || !spectrum(mol, &s) ||
+        !connectivity(mol, &s)) return -1;
+    memcpy(values, s.values, sizeof(s.values));
+    return NUM_GRAPH_DESCRIPTORS;
 }
 
-/* ============================================================================
- * Individual Descriptor Functions (with caching)
- * ============================================================================ */
-
-static _Thread_local const molecule_t* graph_cached_mol = NULL;
-static _Thread_local descriptor_value_t graph_cached_values[NUM_GRAPH_DESCRIPTORS];
-
-static inline void ensure_graph_computed(const molecule_t* mol) {
-    if (graph_cached_mol != mol) {
-        descriptors_compute_graph_all(mol, graph_cached_values);
-        graph_cached_mol = mol;
+/* Avoid dense eigenvalue or flow calculations for simple graph queries. */
+static graph_stats_t* cached_summary(const molecule_t* mol) {
+    static _Thread_local graph_stats_t stats;
+    static _Thread_local const molecule_t* owner;
+    static _Thread_local uint64_t generation;
+    uint64_t token = descriptor_cache_generation();
+    if (!token || token != generation || owner != mol) {
+        generation = 0;
+        if (!graph_summary(mol, &stats)) return NULL;
+        generation = token;
+        owner = mol;
     }
+    return &stats;
+}
+
+const spectral_indices_t* spectral_indices(const molecule_t* mol) {
+    graph_stats_t* s = cached_summary(mol);
+    if (!s || (!s->spectrum_done && !spectrum(mol, s))) return NULL;
+    return &s->spectral;
+}
+
+static cchem_status_t cached_value(const molecule_t* mol, int index, descriptor_value_t* value) {
+    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
+    graph_stats_t* s = cached_summary(mol);
+    if (!s) return CCHEM_ERROR_MEMORY;
+    if ((index == 17 || (index >= 22 && index <= 24)) && !s->spectrum_done &&
+        !spectrum(mol, s)) return CCHEM_ERROR_MEMORY;
+    if ((index == 27 || index == 28) && !s->connectivity_done &&
+        !connectivity(mol, s)) return CCHEM_ERROR_MEMORY;
+    *value = s->values[index];
+    return CCHEM_OK;
 }
 
 #define GRAPH_DESC_FN(name, idx) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_graph_computed(mol); \
-    *value = graph_cached_values[idx]; \
-    return CCHEM_OK; \
+    return cached_value(mol, idx, value); \
 }
 
 GRAPH_DESC_FN(graph_density, 0)
@@ -853,11 +417,11 @@ void descriptors_register_graph(void) {
     REG_GRAPH_DBL("GraphMeanPathLength", "Average shortest path length", desc_graph_mean_path_length);
 
     /* Centrality */
-    REG_GRAPH_DBL("MeanBetweenness", "Mean betweenness centrality", desc_mean_betweenness);
-    REG_GRAPH_DBL("MaxBetweenness", "Maximum betweenness centrality", desc_max_betweenness);
+    REG_GRAPH_DBL("MeanBetweenness", "Mean unnormalized betweenness centrality", desc_mean_betweenness);
+    REG_GRAPH_DBL("MaxBetweenness", "Maximum unnormalized betweenness centrality", desc_max_betweenness);
     REG_GRAPH_DBL("MeanCloseness", "Mean closeness centrality", desc_mean_closeness);
     REG_GRAPH_DBL("MaxEigenvectorCentrality", "Maximum eigenvector centrality", desc_max_eigenvector_centrality);
-    REG_GRAPH_DBL("PolarAtomCentrality", "Mean centrality of polar atoms", desc_polar_atom_centrality);
+    REG_GRAPH_DBL("PolarAtomCentrality", "Mean betweenness of N, O, S, P and halogens", desc_polar_atom_centrality);
 
     /* Clustering */
     REG_GRAPH_DBL("GlobalClustering", "Global clustering coefficient", desc_global_clustering);

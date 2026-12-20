@@ -34,14 +34,14 @@
 /* Memory utilities */
 #include "utils/memory.h"
 
+/* Dataset splitting and Murcko scaffold extraction */
+#include "splitter/splitter.h"
+
 /* Components below require additional dependencies and are excluded from Python bindings */
 #ifndef CCHEM_BUILDING_EXTENSION
 
 /* Molecular depiction (2D/3D rendering) - requires Cairo */
 #include "depictor/depictor.h"
-
-/* Dataset splitting - requires threading */
-#include "splitter/splitter.h"
 
 /* Utilities requiring threading */
 #include "utils/csv.h"
@@ -54,10 +54,10 @@
  * Version Information
  * ============================================================================ */
 
-#define CCHEM_VERSION_MAJOR 1
-#define CCHEM_VERSION_MINOR 1
-#define CCHEM_VERSION_PATCH 3
-#define CCHEM_VERSION_STRING "1.1.3"
+#define CCHEM_VERSION_MAJOR 2
+#define CCHEM_VERSION_MINOR 0
+#define CCHEM_VERSION_PATCH 0
+#define CCHEM_VERSION_STRING "2.0.0"
 
 /** @brief Get version string */
 const char* cchem_version(void);

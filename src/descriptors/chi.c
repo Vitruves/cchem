@@ -16,7 +16,9 @@
 #include <string.h>
 #include <stdbool.h>
 #include <math.h>
-#include "cchem/utils/descriptors.h"
+#include <stdlib.h>
+#include "cache.h"
+#include "chemistry.h"
 #include "cchem/canonicalizer/molecule.h"
 #include "cchem/canonicalizer/atom.h"
 #include "cchem/canonicalizer/bond.h"
@@ -25,566 +27,157 @@
  * Helper Functions
  * ============================================================================ */
 
-/* Get delta (simple connectivity) - number of non-H neighbors */
-static int get_delta(const molecule_t* mol, const atom_t* atom) {
-    int delta = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element != ELEM_H) delta++;
+/* Enumerate each undirected heavy-atom path once. A path can finish by
+ * closing a ring. For a closed ring count one starting point and direction. */
+typedef struct {
+    double simple, valence;
+} path_weight_t;
+
+typedef struct {
+    int path[5];
+    int count[5];
+    path_weight_t sum[5];
+    double y, x, t;
+    path_weight_t* weight;
+} paths_t;
+
+static void extend_path(const molecule_t* mol, paths_t* p, int depth, path_weight_t w) {
+    const atom_t* a = &mol->atoms[p->path[depth]];
+    int length = depth + 1;
+    for (int j = 0; j < a->num_neighbors; j++) {
+        int next = a->neighbors[j];
+        if (mol->atoms[next].element == ELEM_H) continue;
+        if (depth && next == p->path[depth - 1]) continue;
+        int previous = 0;
+        while (previous < depth && p->path[previous] != next) previous++;
+        bool closed = previous < depth;
+        bool take = p->path[0] < next;
+        path_weight_t product = w;
+        if (closed && previous == 0) {
+            take = p->path[1] < p->path[depth];
+            for (int k = 1; k <= depth; k++)
+                if (p->path[k] < next) take = false;
+        } else {
+            /* The only remaining closure through order 4 is a pendant
+             * bond followed by a triangle. */
+            if (closed) take = p->path[2] < p->path[3];
+            product.simple *= p->weight[next].simple;
+            product.valence *= p->weight[next].valence;
+        }
+        if (take) {
+            p->count[length]++;
+            /* Simple path indices exclude rings. RDKit valence Chi
+             * and Kappa use the bond-path convention, including closures. */
+            if (!closed) p->sum[length].simple += product.simple;
+            p->sum[length].valence += product.valence;
+        }
+        if (!closed && length < 4) {
+            p->path[length] = next;
+            extend_path(mol, p, length, product);
+        }
     }
-    return delta;
 }
 
-/* Get delta_v (valence connectivity) */
-static double get_delta_v(const molecule_t* mol, const atom_t* atom) {
-    int h_count = atom->implicit_h_count;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element == ELEM_H) h_count++;
+/* A Y has a unique degree-three center. Extend each Y along one
+ * of its arms for a T, or at the center for a four-arm star. */
+static void clusters(const molecule_t* mol, paths_t* p, int center) {
+    const atom_t* a = &mol->atoms[center];
+    if (a->num_neighbors < 3) return;
+    int arm[MAX_NEIGHBORS], n = 0;
+    for (int i = 0; i < a->num_neighbors; i++) {
+        int b = a->neighbors[i];
+        if (mol->atoms[b].element != ELEM_H) arm[n++] = b;
     }
-
-    /* Zv - valence electrons, Nh - hydrogens */
-    int Zv = 0;
-    switch (atom->element) {
-        case ELEM_C:  Zv = 4; break;
-        case ELEM_N:  Zv = 5; break;
-        case ELEM_O:  Zv = 6; break;
-        case ELEM_S:  Zv = 6; break;
-        case ELEM_F:  Zv = 7; break;
-        case ELEM_Cl: Zv = 7; break;
-        case ELEM_Br: Zv = 7; break;
-        case ELEM_I:  Zv = 7; break;
-        case ELEM_P:  Zv = 5; break;
-        case ELEM_Si: Zv = 4; break;
-        default:      Zv = 4; break;
+    for (int i = 0; i < n; i++) {
+        for (int j = i + 1; j < n; j++) {
+            for (int k = j + 1; k < n; k++) {
+                int ends[] = {arm[i], arm[j], arm[k]};
+                double y = p->weight[center].simple;
+                for (int h = 0; h < 3; h++) y *= p->weight[ends[h]].simple;
+                p->y += y;
+                for (int l = k + 1; l < n; l++) p->x += y * p->weight[arm[l]].simple;
+                for (int h = 0; h < 3; h++) {
+                    const atom_t* end = &mol->atoms[ends[h]];
+                    for (int m = 0; m < end->num_neighbors; m++) {
+                        int b = end->neighbors[m];
+                        if (b == center || b == ends[0] || b == ends[1] || b == ends[2]) continue;
+                        p->t += y * p->weight[b].simple;  /* H weights are zero */
+                    }
+                }
+            }
+        }
     }
-
-    double delta_v = (double)(Zv - h_count);
-    if (delta_v <= 0) delta_v = 0.01;  /* Avoid division by zero */
-    return delta_v;
 }
 
-/* ============================================================================
- * Simple Chi Indices (Chi0-Chi4)
- * ============================================================================ */
+static double shape(double numerator, double paths) {
+    return fabs(paths) < 1e-12 ? 0 : numerator / (paths * paths);
+}
 
-/* Chi0: Zero-order connectivity */
-static cchem_status_t chi_0(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
+static int compute_paths(const molecule_t* mol, descriptor_value_t* values) {
+    if (mol->num_atoms <= 0) {
+        memset(values, 0, 13 * sizeof(*values));
+        return 13;
+    }
+    paths_t p = {0};
+    path_weight_t stack_weight[128];
+    p.weight = (mol->num_atoms <= 128) ? stack_weight : calloc(mol->num_atoms, sizeof(*p.weight));
+    if (!p.weight) return -1;
+    if (p.weight == stack_weight) memset(p.weight, 0, (size_t)mol->num_atoms * sizeof(*p.weight));
+    int heavy = 0;
     for (int i = 0; i < mol->num_atoms; i++) {
         const atom_t* atom = &mol->atoms[i];
         if (atom->element == ELEM_H) continue;
-
-        int delta = get_delta(mol, atom);
-        if (delta > 0) {
-            sum += 1.0 / sqrt((double)delta);
-        }
+        heavy++;
+        double degree = heavy_degree(mol, atom);
+        double delta = valence_delta(mol, atom);
+        if (degree > 0) p.weight[i].simple = 1 / sqrt(degree);
+        if (delta > 0) p.weight[i].valence = 1 / sqrt(delta);
     }
-    value->d = sum;
-    return CCHEM_OK;
-}
-
-/* Chi1: First-order connectivity (edge sum) */
-static cchem_status_t chi_1(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
-    for (int i = 0; i < mol->num_bonds; i++) {
-        const bond_t* bond = &mol->bonds[i];
-        const atom_t* a1 = &mol->atoms[bond->atom1];
-        const atom_t* a2 = &mol->atoms[bond->atom2];
-
-        if (a1->element == ELEM_H || a2->element == ELEM_H) continue;
-
-        int d1 = get_delta(mol, a1);
-        int d2 = get_delta(mol, a2);
-
-        if (d1 > 0 && d2 > 0) {
-            sum += 1.0 / sqrt((double)(d1 * d2));
-        }
-    }
-    value->d = sum;
-    return CCHEM_OK;
-}
-
-/* Chi2: Second-order path connectivity */
-static cchem_status_t chi_2(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
-
-    /* For each atom, find 2-paths through it */
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* center = &mol->atoms[i];
-        if (center->element == ELEM_H) continue;
-
-        int dc = get_delta(mol, center);
-        if (dc < 2) continue;
-
-        /* Count pairs of heavy neighbors */
-        int heavy_nbrs[16];
-        int num_heavy = 0;
-
-        for (int j = 0; j < center->num_neighbors && num_heavy < 16; j++) {
-            if (mol->atoms[center->neighbors[j]].element != ELEM_H) {
-                heavy_nbrs[num_heavy++] = center->neighbors[j];
-            }
-        }
-
-        /* Sum over pairs */
-        for (int j = 0; j < num_heavy; j++) {
-            for (int k = j + 1; k < num_heavy; k++) {
-                int d1 = get_delta(mol, &mol->atoms[heavy_nbrs[j]]);
-                int d2 = get_delta(mol, &mol->atoms[heavy_nbrs[k]]);
-
-                if (d1 > 0 && d2 > 0 && dc > 0) {
-                    sum += 1.0 / sqrt((double)(d1 * dc * d2));
-                }
-            }
-        }
-    }
-    value->d = sum;
-    return CCHEM_OK;
-}
-
-/* Chi3: Third-order path connectivity */
-static cchem_status_t chi_3p(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
-
-    /* For each bond, extend paths in both directions */
-    for (int b = 0; b < mol->num_bonds; b++) {
-        const bond_t* bond = &mol->bonds[b];
-        const atom_t* a1 = &mol->atoms[bond->atom1];
-        const atom_t* a2 = &mol->atoms[bond->atom2];
-
-        if (a1->element == ELEM_H || a2->element == ELEM_H) continue;
-
-        int d1 = get_delta(mol, a1);
-        int d2 = get_delta(mol, a2);
-
-        /* Find neighbors of a1 (not a2) */
-        for (int i = 0; i < a1->num_neighbors; i++) {
-            int ni = a1->neighbors[i];
-            if (ni == bond->atom2) continue;
-            if (mol->atoms[ni].element == ELEM_H) continue;
-
-            int d0 = get_delta(mol, &mol->atoms[ni]);
-
-            /* Find neighbors of a2 (not a1) */
-            for (int j = 0; j < a2->num_neighbors; j++) {
-                int nj = a2->neighbors[j];
-                if (nj == bond->atom1) continue;
-                if (mol->atoms[nj].element == ELEM_H) continue;
-
-                int d3 = get_delta(mol, &mol->atoms[nj]);
-
-                if (d0 > 0 && d1 > 0 && d2 > 0 && d3 > 0) {
-                    sum += 1.0 / sqrt((double)(d0 * d1 * d2 * d3));
-                }
-            }
-        }
-    }
-    value->d = sum;
-    return CCHEM_OK;
-}
-
-/* Chi4: Fourth-order path connectivity (simplified) */
-static cchem_status_t chi_4p(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
-
-    /* Simplified: estimate from Chi3 and molecular size */
-    double chi3_val = 0.0;
-    descriptor_value_t chi3;
-    chi_3p(mol, &chi3);
-    chi3_val = chi3.d;
-
-    /* Approximate Chi4 from Chi3 and average branching */
-    int heavy = 0;
-    double avg_delta = 0.0;
     for (int i = 0; i < mol->num_atoms; i++) {
         if (mol->atoms[i].element == ELEM_H) continue;
-        heavy++;
-        avg_delta += get_delta(mol, &mol->atoms[i]);
+        p.path[0] = i;
+        extend_path(mol, &p, 0, p.weight[i]);
+        clusters(mol, &p, i);
     }
-    if (heavy > 0) avg_delta /= heavy;
-
-    /* Chi4 ~ Chi3 * avg_delta^(-0.5) for typical molecules */
-    sum = chi3_val * pow(avg_delta + 0.5, -0.5);
-
-    value->d = sum;
-    return CCHEM_OK;
+    if (p.weight != stack_weight) free(p.weight);
+    for (int i = 2; i <= 4; i++) {
+        values[i - 2].d = p.sum[i].simple;
+        values[i + 1].d = p.sum[i].valence;
+    }
+    double alpha = hall_kier_alpha(mol);
+    double n = heavy + alpha;
+    values[6].d = shape(n * (n - 1) * (n - 1), p.count[1] + alpha);
+    values[7].d = shape((n - 1) * (n - 2) * (n - 2), p.count[2] + alpha);
+    values[8].d = shape((n - (heavy % 2 ? 1 : 2)) * (n - 3) * (n - 3), p.count[3] + alpha);
+    values[9].d = p.y;
+    values[10].d = p.x;
+    values[11].d = p.t;
+    values[12].d = heavy ? values[6].d * values[7].d / heavy : 0;
+    return 13;
 }
 
-/* ============================================================================
- * Valence Chi Indices (Chi0v-Chi4v)
- * ============================================================================ */
+DEFINE_DESCRIPTOR_CACHE(compute_paths, 13)
 
-/* Chi0v: Zero-order valence connectivity */
-static cchem_status_t chi_0v(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element == ELEM_H) continue;
-
-        double dv = get_delta_v(mol, atom);
-        if (dv > 0) {
-            sum += 1.0 / sqrt(dv);
-        }
-    }
-    value->d = sum;
-    return CCHEM_OK;
+cchem_status_t kier_flexibility(const molecule_t* mol, descriptor_value_t* value) {
+    return cached_value(mol, 12, value);
 }
-
-/* Chi1v: First-order valence connectivity */
-static cchem_status_t chi_1v(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
-    for (int i = 0; i < mol->num_bonds; i++) {
-        const bond_t* bond = &mol->bonds[i];
-        const atom_t* a1 = &mol->atoms[bond->atom1];
-        const atom_t* a2 = &mol->atoms[bond->atom2];
-
-        if (a1->element == ELEM_H || a2->element == ELEM_H) continue;
-
-        double dv1 = get_delta_v(mol, a1);
-        double dv2 = get_delta_v(mol, a2);
-
-        if (dv1 > 0 && dv2 > 0) {
-            sum += 1.0 / sqrt(dv1 * dv2);
-        }
-    }
-    value->d = sum;
-    return CCHEM_OK;
+#define PATH_FN(name, index) \
+static cchem_status_t name(const molecule_t* mol, descriptor_value_t* value) { \
+    return cached_value(mol, index, value); \
 }
-
-/* Chi2v: Second-order valence connectivity */
-static cchem_status_t chi_2v(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* center = &mol->atoms[i];
-        if (center->element == ELEM_H) continue;
-
-        double dvc = get_delta_v(mol, center);
-
-        int heavy_nbrs[16];
-        int num_heavy = 0;
-
-        for (int j = 0; j < center->num_neighbors && num_heavy < 16; j++) {
-            if (mol->atoms[center->neighbors[j]].element != ELEM_H) {
-                heavy_nbrs[num_heavy++] = center->neighbors[j];
-            }
-        }
-
-        for (int j = 0; j < num_heavy; j++) {
-            for (int k = j + 1; k < num_heavy; k++) {
-                double dv1 = get_delta_v(mol, &mol->atoms[heavy_nbrs[j]]);
-                double dv2 = get_delta_v(mol, &mol->atoms[heavy_nbrs[k]]);
-
-                if (dv1 > 0 && dvc > 0 && dv2 > 0) {
-                    sum += 1.0 / sqrt(dv1 * dvc * dv2);
-                }
-            }
-        }
-    }
-    value->d = sum;
-    return CCHEM_OK;
-}
-
-/* Chi3v: Third-order valence path connectivity */
-static cchem_status_t chi_3v(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
-
-    for (int b = 0; b < mol->num_bonds; b++) {
-        const bond_t* bond = &mol->bonds[b];
-        const atom_t* a1 = &mol->atoms[bond->atom1];
-        const atom_t* a2 = &mol->atoms[bond->atom2];
-
-        if (a1->element == ELEM_H || a2->element == ELEM_H) continue;
-
-        double dv1 = get_delta_v(mol, a1);
-        double dv2 = get_delta_v(mol, a2);
-
-        for (int i = 0; i < a1->num_neighbors; i++) {
-            int ni = a1->neighbors[i];
-            if (ni == bond->atom2) continue;
-            if (mol->atoms[ni].element == ELEM_H) continue;
-
-            double dv0 = get_delta_v(mol, &mol->atoms[ni]);
-
-            for (int j = 0; j < a2->num_neighbors; j++) {
-                int nj = a2->neighbors[j];
-                if (nj == bond->atom1) continue;
-                if (mol->atoms[nj].element == ELEM_H) continue;
-
-                double dv3 = get_delta_v(mol, &mol->atoms[nj]);
-
-                if (dv0 > 0 && dv1 > 0 && dv2 > 0 && dv3 > 0) {
-                    sum += 1.0 / sqrt(dv0 * dv1 * dv2 * dv3);
-                }
-            }
-        }
-    }
-    value->d = sum;
-    return CCHEM_OK;
-}
-
-/* Chi4v: Fourth-order valence path (estimated) */
-static cchem_status_t chi_4v(const molecule_t* mol, descriptor_value_t* value) {
-    descriptor_value_t chi3v;
-    chi_3v(mol, &chi3v);
-
-    int heavy = 0;
-    double avg_dv = 0.0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element == ELEM_H) continue;
-        heavy++;
-        avg_dv += get_delta_v(mol, &mol->atoms[i]);
-    }
-    if (heavy > 0) avg_dv /= heavy;
-
-    value->d = chi3v.d * pow(avg_dv + 0.5, -0.5);
-    return CCHEM_OK;
-}
-
-/* ============================================================================
- * Cluster Chi Indices
- * ============================================================================ */
-
-/* Chi3c: 3-cluster (Y-shaped branching) */
-static cchem_status_t chi_3c(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
-
-    /* Find atoms with 3+ heavy neighbors (branching points) */
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* center = &mol->atoms[i];
-        if (center->element == ELEM_H) continue;
-
-        int heavy_nbrs[16];
-        int num_heavy = 0;
-
-        for (int j = 0; j < center->num_neighbors && num_heavy < 16; j++) {
-            if (mol->atoms[center->neighbors[j]].element != ELEM_H) {
-                heavy_nbrs[num_heavy++] = center->neighbors[j];
-            }
-        }
-
-        if (num_heavy < 3) continue;
-
-        int dc = get_delta(mol, center);
-
-        /* Sum over all 3-combinations */
-        for (int a = 0; a < num_heavy; a++) {
-            for (int b = a + 1; b < num_heavy; b++) {
-                for (int c = b + 1; c < num_heavy; c++) {
-                    int da = get_delta(mol, &mol->atoms[heavy_nbrs[a]]);
-                    int db = get_delta(mol, &mol->atoms[heavy_nbrs[b]]);
-                    int dcc = get_delta(mol, &mol->atoms[heavy_nbrs[c]]);
-
-                    if (da > 0 && db > 0 && dcc > 0 && dc > 0) {
-                        sum += 1.0 / sqrt((double)(da * db * dcc * dc));
-                    }
-                }
-            }
-        }
-    }
-    value->d = sum;
-    return CCHEM_OK;
-}
-
-/* Chi4c: 4-cluster (X-shaped branching) */
-static cchem_status_t chi_4c(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* center = &mol->atoms[i];
-        if (center->element == ELEM_H) continue;
-
-        int heavy_nbrs[16];
-        int num_heavy = 0;
-
-        for (int j = 0; j < center->num_neighbors && num_heavy < 16; j++) {
-            if (mol->atoms[center->neighbors[j]].element != ELEM_H) {
-                heavy_nbrs[num_heavy++] = center->neighbors[j];
-            }
-        }
-
-        if (num_heavy < 4) continue;
-
-        int dc = get_delta(mol, center);
-
-        /* Sum over all 4-combinations */
-        for (int a = 0; a < num_heavy; a++) {
-            for (int b = a + 1; b < num_heavy; b++) {
-                for (int c = b + 1; c < num_heavy; c++) {
-                    for (int d = c + 1; d < num_heavy; d++) {
-                        int da = get_delta(mol, &mol->atoms[heavy_nbrs[a]]);
-                        int db = get_delta(mol, &mol->atoms[heavy_nbrs[b]]);
-                        int dcc = get_delta(mol, &mol->atoms[heavy_nbrs[c]]);
-                        int dd = get_delta(mol, &mol->atoms[heavy_nbrs[d]]);
-
-                        if (da > 0 && db > 0 && dcc > 0 && dd > 0 && dc > 0) {
-                            sum += 1.0 / sqrt((double)(da * db * dcc * dd * dc));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    value->d = sum;
-    return CCHEM_OK;
-}
-
-/* Chi4pc: Path-cluster (T-shaped) */
-static cchem_status_t chi_4pc(const molecule_t* mol, descriptor_value_t* value) {
-    double sum = 0.0;
-
-    /* For each bond, check if one end has additional branching */
-    for (int b = 0; b < mol->num_bonds; b++) {
-        const bond_t* bond = &mol->bonds[b];
-        const atom_t* a1 = &mol->atoms[bond->atom1];
-        const atom_t* a2 = &mol->atoms[bond->atom2];
-
-        if (a1->element == ELEM_H || a2->element == ELEM_H) continue;
-
-        int d1 = get_delta(mol, a1);
-        int d2 = get_delta(mol, a2);
-
-        /* Check for 3-branching at a2 (T-junction) */
-        if (d2 >= 3) {
-            int nbrs[16];
-            int num = 0;
-            for (int j = 0; j < a2->num_neighbors && num < 16; j++) {
-                int nj = a2->neighbors[j];
-                if (nj != bond->atom1 && mol->atoms[nj].element != ELEM_H) {
-                    nbrs[num++] = nj;
-                }
-            }
-
-            if (num >= 2) {
-                for (int i = 0; i < num; i++) {
-                    for (int k = i + 1; k < num; k++) {
-                        int di = get_delta(mol, &mol->atoms[nbrs[i]]);
-                        int dk = get_delta(mol, &mol->atoms[nbrs[k]]);
-
-                        if (d1 > 0 && d2 > 0 && di > 0 && dk > 0) {
-                            sum += 1.0 / sqrt((double)(d1 * d2 * di * dk));
-                        }
-                    }
-                }
-            }
-        }
-
-        /* Check for 3-branching at a1 */
-        if (d1 >= 3) {
-            int nbrs[16];
-            int num = 0;
-            for (int j = 0; j < a1->num_neighbors && num < 16; j++) {
-                int nj = a1->neighbors[j];
-                if (nj != bond->atom2 && mol->atoms[nj].element != ELEM_H) {
-                    nbrs[num++] = nj;
-                }
-            }
-
-            if (num >= 2) {
-                for (int i = 0; i < num; i++) {
-                    for (int k = i + 1; k < num; k++) {
-                        int di = get_delta(mol, &mol->atoms[nbrs[i]]);
-                        int dk = get_delta(mol, &mol->atoms[nbrs[k]]);
-
-                        if (d1 > 0 && d2 > 0 && di > 0 && dk > 0) {
-                            sum += 1.0 / sqrt((double)(d2 * d1 * di * dk));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    value->d = sum;
-    return CCHEM_OK;
-}
-
-/* ============================================================================
- * Kappa Shape Indices
- * ============================================================================ */
-
-/* Kappa1: First shape index */
-static cchem_status_t kappa_1(const molecule_t* mol, descriptor_value_t* value) {
-    int n = 0;  /* Heavy atoms */
-    int m = 0;  /* Heavy bonds */
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) n++;
-    }
-
-    for (int i = 0; i < mol->num_bonds; i++) {
-        const bond_t* b = &mol->bonds[i];
-        if (mol->atoms[b->atom1].element != ELEM_H &&
-            mol->atoms[b->atom2].element != ELEM_H) {
-            m++;
-        }
-    }
-
-    if (m == 0 || n < 2) {
-        value->d = 0.0;
-        return CCHEM_OK;
-    }
-
-    /* kappa1 = (n-1)^2 / m^2 for n>1 */
-    value->d = (double)((n - 1) * (n - 1)) / (m * m);
-    return CCHEM_OK;
-}
-
-/* Kappa2: Second shape index */
-static cchem_status_t kappa_2(const molecule_t* mol, descriptor_value_t* value) {
-    int n = 0;
-    int p2 = 0;  /* 2-paths */
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) n++;
-    }
-
-    /* Count 2-paths */
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element == ELEM_H) continue;
-
-        int heavy = 0;
-        for (int j = 0; j < atom->num_neighbors; j++) {
-            if (mol->atoms[atom->neighbors[j]].element != ELEM_H) heavy++;
-        }
-        /* C(heavy,2) = heavy*(heavy-1)/2 */
-        p2 += (heavy * (heavy - 1)) / 2;
-    }
-
-    if (p2 == 0 || n < 3) {
-        value->d = 0.0;
-        return CCHEM_OK;
-    }
-
-    value->d = (double)((n - 1) * (n - 2)) / (p2 * p2);
-    return CCHEM_OK;
-}
-
-/* Kappa3: Third shape index */
-static cchem_status_t kappa_3(const molecule_t* mol, descriptor_value_t* value) {
-    int n = 0;
-    descriptor_value_t chi3;
-    chi_3p(mol, &chi3);
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) n++;
-    }
-
-    if (n < 4 || chi3.d < 0.001) {
-        value->d = 0.0;
-        return CCHEM_OK;
-    }
-
-    /* Approximate p3 from chi3 */
-    double p3 = chi3.d * chi3.d;
-    if (p3 < 1) p3 = 1;
-
-    value->d = (double)((n - 1) * (n - 3)) / (p3 * p3);
-    return CCHEM_OK;
-}
-
-/* ============================================================================
- * Registration
- * ============================================================================ */
+PATH_FN(chi_2, 0)
+PATH_FN(chi_3p, 1)
+PATH_FN(chi_4p, 2)
+PATH_FN(chi_2v, 3)
+PATH_FN(chi_3v, 4)
+PATH_FN(chi_4v, 5)
+PATH_FN(kappa_1, 6)
+PATH_FN(kappa_2, 7)
+PATH_FN(kappa_3, 8)
+
+PATH_FN(chi_3c, 9)
+PATH_FN(chi_4c, 10)
+PATH_FN(chi_4pc, 11)
 
 #define REGISTER_CHI(name_str, desc_str, func) do { \
     descriptor_def_t def = {0}; \
@@ -598,15 +191,11 @@ static cchem_status_t kappa_3(const molecule_t* mol, descriptor_value_t* value) 
 
 void descriptors_register_chi(void) {
     /* Simple Chi indices */
-    REGISTER_CHI("Chi0", "Zero-order connectivity", chi_0);
-    REGISTER_CHI("Chi1", "First-order connectivity", chi_1);
     REGISTER_CHI("Chi2", "Second-order path connectivity", chi_2);
     REGISTER_CHI("Chi3p", "Third-order path connectivity", chi_3p);
     REGISTER_CHI("Chi4p", "Fourth-order path connectivity", chi_4p);
 
     /* Valence Chi indices */
-    REGISTER_CHI("Chi0v", "Zero-order valence connectivity", chi_0v);
-    REGISTER_CHI("Chi1v", "First-order valence connectivity", chi_1v);
     REGISTER_CHI("Chi2v", "Second-order valence connectivity", chi_2v);
     REGISTER_CHI("Chi3v", "Third-order valence connectivity", chi_3v);
     REGISTER_CHI("Chi4v", "Fourth-order valence connectivity", chi_4v);

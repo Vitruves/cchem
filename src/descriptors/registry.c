@@ -15,17 +15,13 @@
 /* Global registry instance */
 descriptor_registry_t g_descriptor_registry = {0};
 
-/* Global cache generation counter - incremented each time a new molecule is parsed */
-static _Thread_local uint64_t g_cache_generation = 0;
+/* Zero disables reuse for standalone calls, including direct def->compute.
+ * Nested batches get a distinct token and restore the caller's scope. */
+static _Thread_local uint64_t active_batch;
+static _Thread_local uint64_t next_batch;
 
-/* Get current cache generation */
 uint64_t descriptor_cache_generation(void) {
-    return g_cache_generation;
-}
-
-/* Increment cache generation (called before computing descriptors on new molecule) */
-static void descriptor_cache_invalidate(void) {
-    g_cache_generation++;
+    return active_batch;
 }
 
 /* ============================================================================
@@ -145,6 +141,31 @@ void descriptors_init(void) {
     descriptors_register_atompairs_ext();
     descriptors_register_framework();
     descriptors_register_constitutional();
+    descriptors_register_mlfer();
+    descriptors_register_pharm2d();
+    descriptors_register_medchem();
+    descriptors_register_general_ext();
+    descriptors_register_adme_ext();
+    descriptors_register_physchem_graph();
+    descriptors_register_noncovalent();
+    descriptors_register_qsar_classic();
+    descriptors_register_qsar_classic2();
+    descriptors_register_qsar_simd();
+    descriptors_register_qsar_orig();
+    descriptors_register_qsar_bitopic();
+    descriptors_register_qsar_tensor();
+    descriptors_register_qsar_physics();
+    descriptors_register_qsar_infogeo();
+    descriptors_register_qsar_binding();
+    descriptors_register_qsar_topo_fields();
+    descriptors_register_qsar_frontier();
+    descriptors_register_qsar_frontier2();
+    descriptors_register_qsar_context();
+    descriptors_register_pi_response();
+    descriptors_register_qsar_chemphys();
+    descriptors_register_rdkit_classic();
+    descriptors_register_rdkit_fragments();
+    descriptors_register_qsar_bitgraph();
 }
 
 void descriptors_cleanup(void) {
@@ -187,7 +208,8 @@ cchem_status_t descriptor_register(const descriptor_def_t* def) {
 }
 
 const descriptor_def_t* descriptor_get(const char* name) {
-    if (!name || !name[0]) return NULL;
+    if (!g_descriptor_registry.initialized || !name || !name[0] ||
+        strlen(name) >= MAX_DESCRIPTOR_NAME) return NULL;
 
     /* Pre-compute lowercase query once (on stack, no allocation) */
     char name_lower[MAX_DESCRIPTOR_NAME];
@@ -297,9 +319,6 @@ cchem_status_t descriptor_compute_from_smiles(const char* smiles,
         return CCHEM_ERROR_PARSE;
     }
 
-    /* Invalidate descriptor caches for new molecule */
-    descriptor_cache_invalidate();
-
     /* Compute descriptor */
     cchem_status_t status = descriptor_compute(mol, name, value);
     molecule_free(mol);
@@ -307,132 +326,58 @@ cchem_status_t descriptor_compute_from_smiles(const char* smiles,
     return status;
 }
 
+cchem_status_t descriptors_compute_resolved(const molecule_t* mol,
+                                            const descriptor_def_t* const* defs,
+                                            int count, descriptor_value_t* values) {
+    if (!mol || !defs || !values || count <= 0 || count > MAX_DESCRIPTORS)
+        return CCHEM_ERROR_INVALID_INPUT;
+
+    uint64_t outer = active_batch;
+    active_batch = ++next_batch;
+    cchem_status_t status = CCHEM_OK;
+    for (int i = 0; i < count; i++) {
+        if (!defs[i] || !defs[i]->compute) {
+            status = CCHEM_ERROR_INVALID_INPUT;
+            break;
+        }
+        status = defs[i]->compute(mol, &values[i]);
+        if (status != CCHEM_OK) break;
+    }
+    active_batch = outer;
+    return status;
+}
+
 cchem_status_t descriptors_compute_batch(const molecule_t* mol,
                                          const char** names,
                                          int num_descriptors,
                                          descriptor_value_t* values) {
-    if (!mol || !names || !values || num_descriptors <= 0) {
+    if (!names || num_descriptors <= 0 || num_descriptors > MAX_DESCRIPTORS)
         return CCHEM_ERROR_INVALID_INPUT;
-    }
 
-    /* Group descriptors by category for optimized batch computation */
-    const descriptor_def_t* descs[MAX_DESCRIPTORS];
-
+    const descriptor_def_t* defs[MAX_DESCRIPTORS];
     for (int i = 0; i < num_descriptors; i++) {
-        descs[i] = descriptor_get(names[i]);
-        if (!descs[i]) {
-            return CCHEM_ERROR_INVALID_INPUT;
-        }
+        defs[i] = descriptor_get(names[i]);
+        if (!defs[i]) return CCHEM_ERROR_INVALID_INPUT;
     }
-
-    /* Check if we have a batch compute function for the category */
-    /* For now, fall back to individual computation */
-    /* TODO: Implement optimized batch compute for each category */
-
-    for (int i = 0; i < num_descriptors; i++) {
-        cchem_status_t status = descs[i]->compute(mol, &values[i]);
-        if (status != CCHEM_OK) {
-            return status;
-        }
-    }
-
-    return CCHEM_OK;
+    return descriptors_compute_resolved(mol, defs, num_descriptors, values);
 }
 
 int descriptors_compute_all(const molecule_t* mol,
                             const char** out_names,
                             descriptor_value_t* out_values,
                             int max_descriptors) {
-    if (!mol || !out_values || max_descriptors <= 0) {
+    if (!mol || !out_values || max_descriptors <= 0) return -1;
+
+    /* Several unrelated groups share a category. Only the registered
+     * definition knows the computation, slot and union type for its name. */
+    const descriptor_def_t* defs[MAX_DESCRIPTORS];
+    int count = descriptor_get_all(defs, max_descriptors);
+    if (!count) return 0;
+    if (descriptors_compute_resolved(mol, defs, count, out_values) != CCHEM_OK)
         return -1;
+    if (out_names) {
+        for (int i = 0; i < count; i++) out_names[i] = defs[i]->name;
     }
-
-    int count = 0;
-
-    /* Use optimized batch computation for categories that support it.
-     * Categories are registered in order: counts, logp, ratios, electronic, steric, energetic, bitstring.
-     * We iterate through and use batch functions where available. */
-
-    for (int i = 0; i < g_descriptor_registry.num_descriptors && count < max_descriptors; i++) {
-        const descriptor_def_t* def = &g_descriptor_registry.descriptors[i];
-        descriptor_category_t cat = def->category;
-
-        /* Check if this is the first descriptor of a category with batch support */
-        bool is_first_in_cat = (i == 0) || (g_descriptor_registry.descriptors[i-1].category != cat);
-
-        if (is_first_in_cat) {
-            /* Try batch computation for supported categories */
-            int batch_count = 0;
-            descriptor_value_t batch_values[128];  /* Enough for largest category (counts: 83) */
-
-            switch (cat) {
-                case DESC_CATEGORY_COUNTS:
-                    batch_count = descriptors_compute_counts_all(mol, batch_values);
-                    break;
-                case DESC_CATEGORY_ELECTRONIC:
-                    batch_count = descriptors_compute_electronic_all(mol, batch_values);
-                    break;
-                case DESC_CATEGORY_RATIOS:
-                    batch_count = descriptors_compute_ratios_all(mol, batch_values);
-                    break;
-                case DESC_CATEGORY_STERIC:
-                    batch_count = descriptors_compute_steric_all(mol, batch_values);
-                    break;
-                case DESC_CATEGORY_ENERGETIC:
-                    batch_count = descriptors_compute_energetic_all(mol, batch_values);
-                    break;
-                case DESC_CATEGORY_BITSTRING:
-                    batch_count = descriptors_compute_bitstring_all(mol, batch_values);
-                    break;
-                case DESC_CATEGORY_FINGERPRINT:
-                    batch_count = descriptors_compute_hash_all(mol, batch_values);
-                    break;
-                case DESC_CATEGORY_PROPERTIES:
-                    batch_count = descriptors_compute_fractional_all(mol, batch_values);
-                    break;
-                case DESC_CATEGORY_CUSTOM:
-                    batch_count = descriptors_compute_graph_all(mol, batch_values);
-                    break;
-                case DESC_CATEGORY_CONSTITUTIONAL:
-                    batch_count = descriptors_compute_constitutional_all(mol, batch_values);
-                    break;
-                default:
-                    batch_count = 0;
-                    break;
-            }
-
-            if (batch_count > 0) {
-                /* Copy batch results */
-                int j = i;
-                int b = 0;
-                while (j < g_descriptor_registry.num_descriptors &&
-                       g_descriptor_registry.descriptors[j].category == cat &&
-                       count < max_descriptors &&
-                       b < batch_count) {
-                    out_values[count] = batch_values[b];
-                    if (out_names) {
-                        out_names[count] = g_descriptor_registry.descriptors[j].name;
-                    }
-                    count++;
-                    j++;
-                    b++;
-                }
-                /* Skip to end of this category */
-                i = j - 1;
-                continue;
-            }
-        }
-
-        /* Fallback to individual computation */
-        cchem_status_t status = def->compute(mol, &out_values[count]);
-        if (status == CCHEM_OK) {
-            if (out_names) {
-                out_names[count] = def->name;
-            }
-            count++;
-        }
-    }
-
     return count;
 }
 
@@ -451,7 +396,11 @@ char* descriptor_format_value(const descriptor_def_t* def,
     if (def->value_type == DESC_VALUE_INT) {
         snprintf(buf, buf_size, "%lld", (long long)value->i);
     } else {
-        snprintf(buf, buf_size, "%.6g", value->d);
+        /* Keep simple decimal inputs readable. Preserve the last bits of
+         * computed values when a table is read back as binary64. */
+        int n = snprintf(buf, buf_size, "%.15g", value->d);
+        if (n > 0 && (size_t)n < buf_size && strtod(buf, NULL) != value->d)
+            snprintf(buf, buf_size, "%.17g", value->d);
     }
 
     return buf;
@@ -492,8 +441,8 @@ int descriptor_parse_names(const char* input,
         while (*token && isspace((unsigned char)*token)) token++;
 
         /* Skip trailing whitespace */
-        char* end = token + strlen(token) - 1;
-        while (end > token && isspace((unsigned char)*end)) *end-- = '\0';
+        char* end = token + strlen(token);
+        while (end > token && isspace((unsigned char)end[-1])) *--end = '\0';
 
         if (*token) {
             /* Verify descriptor exists */
@@ -515,6 +464,10 @@ int descriptor_parse_names(const char* input,
         token = strtok(NULL, ",");
     }
 
+    if (token) {
+        descriptor_free_names(out_names, count);
+        count = -1;
+    }
     free(copy);
     return count;
 }

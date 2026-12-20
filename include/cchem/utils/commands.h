@@ -38,11 +38,7 @@
 #endif
 #include "cchem/splitter/splitter.h"
 
-#ifdef HAVE_PARQUET
-#include "cchem/utils/parquet.h"
-#endif
-
-#define VERSION "1.1.3"
+#define VERSION CCHEM_VERSION_STRING
 
 /* ============================================================================
  * Command Entry Points
@@ -90,6 +86,15 @@ int cmd_depict(int argc, char* argv[]);
  */
 int cmd_split(int argc, char* argv[]);
 
+int cmd_sanitize(int argc, char* argv[]);
+int cmd_tautomers(int argc, char* argv[]);
+int cmd_compare(int argc, char* argv[]);
+int cmd_scaffold(int argc, char* argv[]);
+int cmd_fingerprint(int argc, char* argv[]);
+int cmd_similarity(int argc, char* argv[]);
+int cmd_info(int argc, char* argv[]);
+int cmd_completions(int argc, char* argv[]);
+
 /* ============================================================================
  * Usage Printers
  * ============================================================================ */
@@ -101,6 +106,14 @@ void print_compute_usage(const char* prog_name);
 void print_depict_usage(const char* prog_name);
 #endif
 void print_split_usage(const char* prog_name);
+void print_sanitize_usage(const char* prog_name);
+void print_tautomers_usage(const char* prog_name);
+void print_compare_usage(const char* prog_name);
+void print_scaffold_usage(const char* prog_name);
+void print_fingerprint_usage(const char* prog_name);
+void print_similarity_usage(const char* prog_name);
+void print_info_usage(const char* prog_name);
+void print_completions_usage(const char* prog_name);
 
 /* ============================================================================
  * Shared Utilities for Compute Pipeline

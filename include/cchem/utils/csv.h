@@ -91,8 +91,14 @@ csv_status_t csv_document_read(csv_document_t* doc, const char* filename,
 /* Write document to file */
 csv_status_t csv_document_write(const csv_document_t* doc, const char* filename);
 
+/* Detect delimiter from file extension ('\t' for .tsv, ',' otherwise) */
+char csv_detect_delimiter(const char* filename);
+
 /* Create CSV reader */
 csv_reader_t* csv_reader_create(const char* filename);
+
+/* Create CSV reader with explicit delimiter */
+csv_reader_t* csv_reader_create_with_delimiter(const char* filename, char delimiter);
 
 /* Free CSV reader */
 void csv_reader_free(csv_reader_t* reader);
@@ -111,6 +117,12 @@ const char* csv_reader_get_error(const csv_reader_t* reader);
 
 /* Create CSV writer */
 csv_writer_t* csv_writer_create(const char* filename);
+
+/* Create CSV writer with explicit delimiter */
+csv_writer_t* csv_writer_create_with_delimiter(const char* filename, char delimiter);
+
+/* Close and free the writer, reporting buffered I/O errors. */
+csv_status_t csv_writer_finish(csv_writer_t* writer);
 
 /* Free CSV writer */
 void csv_writer_free(csv_writer_t* writer);
@@ -229,15 +241,15 @@ void csv_mmap_reader_free(csv_mmap_reader_t* reader);
  */
 const char* csv_mmap_reader_next_line(csv_mmap_reader_t* reader, size_t* len);
 
-/* Parse a line into fields (zero-copy where possible)
+/* Parse a line into fields (up to 65535 bytes)
  * fields: pre-allocated array of char* pointers
  * max_fields: capacity of fields array
  * line: pointer from csv_mmap_reader_next_line
  * len: length from csv_mmap_reader_next_line
  * Returns number of fields parsed, or -1 on error
  *
- * NOTE: For simple CSV (no quotes), fields point directly into mmap'd data.
- *       For quoted fields, uses thread-local buffer.
+ * Field pointers are valid until the next call on this thread.
+ * Use csv_reader_next() for arbitrarily long records.
  */
 int csv_mmap_parse_line(const char* line, size_t len, char delimiter,
                         const char** fields, int max_fields);

@@ -1,513 +1,304 @@
-/**
- * @file aromatic.c
- * @brief Aromatic Pattern Descriptors - Detailed aromatic system analysis
- *
- * Categories:
- * 1. Aromatic Ring Classification (20 descriptors)
- *    - Benzene, pyridine, pyrimidine, pyrrole, furan, thiophene, imidazole
- *    - Fused systems, biphenyl, isolated, bridged, mixed 5-6
- *
- * 2. Aromatic Density & Distribution (16 descriptors)
- *    - Atom/bond/surface density, terminal/branch/core distribution
- *    - Connection degrees, heteroatom counts
- *
- * 3. Aromatic Electronic Properties (16 descriptors)
- *    - EN, polarizability, charge, E-State for aromatic atoms
- *    - IP, EA, mass fraction, pi electrons
- *
- * 4. Aromatic Topology & Connectivity (12 descriptors)
- *    - Bridges, fusion degree, clustering, substitution patterns
- *
- * Total: 64 descriptors
- */
-
-#include "cchem/compat.h"
-#include <string.h>
-#include <stdlib.h>
+/* Aromatic ring topology and atom-property partitions. Fully aromatic
+ * cycles are vertices of the fusion graph. Connect cycles that share
+ * bonds, excluding single biaryl links and spiro junctions. */
 #include <math.h>
-#include "cchem/utils/descriptors.h"
-#include "cchem/canonicalizer/molecule.h"
-#include "cchem/canonicalizer/atom.h"
-#include "cchem/canonicalizer/bond.h"
+#include <stdlib.h>
+#include <string.h>
+#include "cache.h"
+#include "charges.h"
+#include "chemistry.h"
+#include "distances.h"
+#include "fast_linalg.h"
+#include "properties.h"
 
-/* Total aromatic descriptors */
-#define NUM_AROM_DESCRIPTORS 64
+enum { NUM_AROM_DESCRIPTORS = 64 };
 
-/* Maximum atoms for stack allocation */
-#define MAX_ATOMS_STACK 256
+typedef struct {
+    int membership, attachments;
+    bool spiro;
+} position_t;
 
-/* ============================================================================
- * Atomic Property Tables
- * ============================================================================ */
+typedef struct {
+    int count, isolated, fused2, fused3, fused4, bridged, mixed, max_size;
+    int carbon, hetero_mix, naphthalene, anthracene, phenanthrene;
+    int positions[4], spiro, degree;
+    double mean_distance, clustering;
+} topology_t;
 
-static const double AROM_EN[] = {
-    [ELEM_H]  = 2.20,  [ELEM_C]  = 2.55,  [ELEM_N]  = 3.04,
-    [ELEM_O]  = 3.44,  [ELEM_F]  = 3.98,  [ELEM_S]  = 2.58,
-    [ELEM_P]  = 2.19,  [ELEM_Se] = 2.55,
-};
-
-static const double AROM_POL[] = {
-    [ELEM_H]  = 0.667, [ELEM_C]  = 1.76,  [ELEM_N]  = 1.10,
-    [ELEM_O]  = 0.802, [ELEM_F]  = 0.557, [ELEM_S]  = 2.90,
-    [ELEM_P]  = 3.63,  [ELEM_Se] = 3.77,
-};
-
-static const double AROM_IP[] = {
-    [ELEM_H]  = 13.60, [ELEM_C]  = 11.26, [ELEM_N]  = 14.53,
-    [ELEM_O]  = 13.62, [ELEM_F]  = 17.42, [ELEM_S]  = 10.36,
-    [ELEM_P]  = 10.49, [ELEM_Se] = 9.75,
-};
-
-static const double AROM_EA[] = {
-    [ELEM_H]  = 0.75,  [ELEM_C]  = 1.26,  [ELEM_N]  = -0.07,
-    [ELEM_O]  = 1.46,  [ELEM_F]  = 3.40,  [ELEM_S]  = 2.08,
-    [ELEM_P]  = 0.75,  [ELEM_Se] = 2.02,
-};
-
-static const double AROM_MASS[] = {
-    [ELEM_H]  = 1.008,  [ELEM_C]  = 12.011, [ELEM_N]  = 14.007,
-    [ELEM_O]  = 15.999, [ELEM_F]  = 18.998, [ELEM_S]  = 32.065,
-    [ELEM_P]  = 30.974, [ELEM_Se] = 78.960,
-};
-
-/* ============================================================================
- * Helper Functions
- * ============================================================================ */
-
-static inline double get_prop(element_t elem, const double* table, double def) {
-    if (elem <= 0 || elem >= 128) return def;
-    double v = table[elem];
-    return (v != 0.0) ? v : def;
+static int shared_edge(const ring_t* a, const ring_t* b) {
+    for (int i = 0; i < a->size; i++)
+        for (int j = 0; j < b->size; j++)
+            if (a->bonds[i] == b->bonds[j]) return i;
+    return -1;
 }
 
-/* Check if atom is aromatic (using atom's aromatic flag) */
-static bool is_aromatic_atom(const molecule_t* mol, int atom_idx) {
-    return mol->atoms[atom_idx].aromatic;
+static void component(topology_t* t, const ring_t** rings, const uint8_t* edges,
+                      const int* ids, int size) {
+    if (t->max_size < size) t->max_size = size;
+    if (size == 1) {
+        t->isolated++;
+        return;
+    }
+    t->fused2 += size == 2;
+    t->fused3 += size == 3;
+    t->fused4 += size >= 4;
+    int five = 0, six = 0, degree = 0, center = -1;
+    bool bridged = false;
+    for (int i = 0; i < size; i++) {
+        int u = ids[i], d = 0;
+        five += rings[u]->size == 5;
+        six += rings[u]->size == 6;
+        for (int j = 0; j < size; j++) {
+            int overlap = edges[u*t->count + ids[j]];
+            bridged |= overlap > 1;
+            d += overlap > 0;
+        }
+        if (d == 2) center = i;
+        degree += d;
+    }
+    t->degree += degree;
+    t->bridged += bridged;
+    t->mixed += five && six;
+    t->naphthalene += size == 2 && six == 2;
+    if (size != 3 || six != 3 || degree != 4 || bridged || center < 0) return;
+    const ring_t* r = rings[ids[center]];
+    int j = shared_edge(r, rings[ids[(center+1)%3]]);
+    int k = shared_edge(r, rings[ids[(center+2)%3]]);
+    int gap = abs(j-k);
+    t->anthracene += gap == 3;
+    t->phenanthrene += gap == 2 || gap == 4;
 }
 
-/* Check if ring is aromatic (all atoms aromatic) */
-static bool is_aromatic_ring(const molecule_t* mol, const ring_t* ring) {
-    for (int i = 0; i < ring->size; i++) {
-        if (!is_aromatic_atom(mol, ring->atoms[i])) {
-            return false;
+static bool analyze_rings(const molecule_t* mol, position_t* atoms, topology_t* t) {
+    const ring_t* rings[MAX_RINGS];
+    for (int i = 0; i < mol->num_rings; i++) {
+        const ring_t* r = &mol->rings[i];
+        if (!r->aromatic) continue;
+        rings[t->count++] = r;
+        element_t hetero = ELEM_UNKNOWN;
+        bool mixed = false;
+        for (int k = 0; k < r->size; k++) {
+            int j = r->atoms[k];
+            atoms[j].membership++;
+            element_t e = mol->atoms[j].element;
+            if (e != ELEM_C) {
+                mixed |= hetero != ELEM_UNKNOWN && e != hetero;
+                hetero = e;
+            }
+            if (r->size != 6 || !atoms[j].attachments) continue;
+            for (int l = 0; l < k; l++) {
+                if (!atoms[r->atoms[l]].attachments) continue;
+                int gap = k-l;
+                t->positions[gap > 3 ? 6-gap : gap]++;
+            }
+        }
+        t->carbon += hetero == ELEM_UNKNOWN;
+        t->hetero_mix += mixed;
+    }
+    int n = t->count;
+    if (n <= 1) {
+        t->isolated = t->max_size = n;
+        return true;
+    }
+    fast_graph_t* g = fast_graph_get(mol);
+    if (!g || !fast_graph_ensure_bfs(g)) return false;
+    int nh = g->n;
+
+    uint8_t stack_edges[16 * 16];
+    int stack_bond_ids[256];
+    uint8_t* edges = (n <= 16) ? stack_edges : calloc((size_t)n * (size_t)n, sizeof(*edges));
+    int* bond_ids = (mol->num_bonds <= 256)
+        ? stack_bond_ids
+        : calloc((size_t)(mol->num_bonds > 0 ? mol->num_bonds : 1), sizeof(*bond_ids));
+    if (!edges || !bond_ids) {
+        if (edges && edges != stack_edges) free(edges);
+        if (bond_ids && bond_ids != stack_bond_ids) free(bond_ids);
+        return false;
+    }
+    if (edges == stack_edges) memset(edges, 0, (size_t)n * (size_t)n * sizeof(*edges));
+    if (bond_ids == stack_bond_ids && mol->num_bonds > 0)
+        memset(bond_ids, 0, (size_t)mol->num_bonds * sizeof(*bond_ids));
+
+    int pairs = 0;
+    double length = 0;
+    for (int i = 0; i < n-1; i++) {
+        const ring_t* r = rings[i];
+        for (int k = 0; k < r->size; k++) bond_ids[r->bonds[k]] = i+1;
+        for (int j = i+1; j < n; j++) {
+            const ring_t* s = rings[j];
+            int common = 0, last = -1, bonds = 0, d = mol->num_atoms;
+            for (int k = 0; k < s->size; k++) {
+                int x = s->atoms[k];
+                int hx = g->a2h[x];
+                int dx = mol->num_atoms;
+                if (hx >= 0) {
+                    for (int m = 0; m < r->size; m++) {
+                        int hy = g->a2h[r->atoms[m]];
+                        if (hy < 0) continue;
+                        int dr = g->dist[(size_t)hy * (size_t)nh + (size_t)hx];
+                        if (dr < dx) {
+                            dx = dr;
+                            if (dx <= 0) break;
+                        }
+                    }
+                } else {
+                    dx = -1;
+                }
+                if (dx == 0) { common++; last = x; }
+                if (dx < d) d = dx;
+                bonds += bond_ids[s->bonds[k]] == i+1;
+            }
+            if (d > 0) {
+                length += d;
+                pairs++;
+            }
+            if (common == 1 && !atoms[last].spiro) {
+                atoms[last].spiro = true;
+                t->spiro++;
+            }
+            edges[i*n+j] = edges[j*n+i] = (uint8_t)bonds;
         }
     }
+    t->mean_distance = pairs ? length / pairs : 0;
+    bool visited[MAX_RINGS] = {false};
+    int ids[MAX_RINGS];
+    int64_t triples = 0, closed = 0;
+    for (int i = 0; i < n; i++) {
+        if (visited[i]) continue;
+        int tail = 1;
+        ids[0] = i;
+        visited[i] = true;
+        for (int h = 0; h < tail; h++) {
+            int u = ids[h];
+            for (int j = 0; j < n; j++) {
+                if (!edges[u*n+j]) continue;
+                if (!visited[j]) {
+                    visited[j] = true;
+                    ids[tail++] = j;
+                }
+                for (int k = 0; k < j; k++) {
+                    if (!edges[u*n+k]) continue;
+                    triples++;
+                    closed += edges[j*n+k] != 0;
+                }
+            }
+        }
+        component(t, rings, edges, ids, tail);
+    }
+    t->clustering = triples ? (double)closed / triples : 0;
+    if (bond_ids != stack_bond_ids) free(bond_ids);
+    if (edges != stack_edges) free(edges);
     return true;
 }
 
-/* Count heteroatoms in ring */
-static int count_ring_heteroatoms(const molecule_t* mol, const ring_t* ring, element_t elem) {
-    int count = 0;
-    for (int i = 0; i < ring->size; i++) {
-        if (mol->atoms[ring->atoms[i]].element == elem) {
-            count++;
-        }
-    }
-    return count;
-}
-
-/* Check if two rings share an edge (fused) */
-static bool rings_fused(const ring_t* r1, const ring_t* r2) {
-    int shared = 0;
-    for (int i = 0; i < r1->size; i++) {
-        for (int j = 0; j < r2->size; j++) {
-            if (r1->atoms[i] == r2->atoms[j]) {
-                shared++;
-                if (shared >= 2) return true;
-            }
-        }
-    }
-    return false;
-}
-
-/* Count aromatic neighbors not in aromatic ring with atom */
-static int count_non_arom_neighbors(const molecule_t* mol, int atom_idx) {
-    const atom_t* atom = &mol->atoms[atom_idx];
-    int count = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        int nb = atom->neighbors[i];
-        if (!is_aromatic_atom(mol, nb)) {
-            count++;
-        }
-    }
-    return count;
-}
-
-/* ============================================================================
- * Main Computation
- * ============================================================================ */
-
 int descriptors_compute_aromatic_all(const molecule_t* mol, descriptor_value_t* values) {
     if (!mol || !values) return -1;
-
-    for (int i = 0; i < NUM_AROM_DESCRIPTORS; i++) {
-        values[i].d = 0.0;
-    }
-
-    /* Count heavy atoms and aromatic atoms */
-    int n_heavy = 0;
-    int n_aromatic = 0;
-    int n_arom_bonds = 0;
-    double total_mass = 0.0;
-    double arom_mass = 0.0;
-
+    int n = 0, heavy = 0;
     for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) {
-            n_heavy++;
-            total_mass += get_prop(mol->atoms[i].element, AROM_MASS, 12.0);
-            if (is_aromatic_atom(mol, i)) {
-                n_aromatic++;
-                arom_mass += get_prop(mol->atoms[i].element, AROM_MASS, 12.0);
-            }
-        }
+        n += mol->atoms[i].aromatic;
+        heavy += mol->atoms[i].element != ELEM_H;
     }
-
-    for (int b = 0; b < mol->num_bonds; b++) {
-        if (mol->bonds[b].aromatic) n_arom_bonds++;
+    if (!n) {
+        memset(values, 0, NUM_AROM_DESCRIPTORS * sizeof(*values));
+        return NUM_AROM_DESCRIPTORS;
     }
-
-    if (n_heavy == 0) return NUM_AROM_DESCRIPTORS;
-
-    /* ====================================================================
-     * Section 1: Ring Classification (20 descriptors, idx 0-19)
-     * ==================================================================== */
-
-    int benzene = 0, pyridine = 0, pyrimidine = 0, pyrrole = 0;
-    int furan = 0, thiophene = 0, imidazole = 0;
-    int fused2 = 0, fused3 = 0, fused4plus = 0;
-    int biphenyl = 0, isolated = 0, bridged = 0, mixed56 = 0;
-    int all_carbon = 0, heterocyclic = 0, polycyclic = 0;
-    int naphthalene = 0, anthracene = 0, phenanthrene = 0;
-
-    /* Track fused ring systems */
-    int* ring_fused_count = (int*)alloca(mol->num_rings * sizeof(int));
-    memset(ring_fused_count, 0, mol->num_rings * sizeof(int));
-
-    /* Analyze each aromatic ring */
-    for (int r = 0; r < mol->num_rings && r < MAX_RINGS; r++) {
-        const ring_t* ring = &mol->rings[r];
-        if (!is_aromatic_ring(mol, ring)) continue;
-
-        int n_N = count_ring_heteroatoms(mol, ring, ELEM_N);
-        int n_O = count_ring_heteroatoms(mol, ring, ELEM_O);
-        int n_S = count_ring_heteroatoms(mol, ring, ELEM_S);
-        int n_hetero = n_N + n_O + n_S;
-
-        if (ring->size == 6) {
-            if (n_hetero == 0) benzene++;
-            else if (n_N == 1 && n_O == 0 && n_S == 0) pyridine++;
-            else if (n_N == 2 && n_O == 0 && n_S == 0) pyrimidine++;
-        } else if (ring->size == 5) {
-            if (n_N == 1 && n_O == 0 && n_S == 0) pyrrole++;
-            else if (n_O == 1 && n_N == 0 && n_S == 0) furan++;
-            else if (n_S == 1 && n_N == 0 && n_O == 0) thiophene++;
-            else if (n_N == 2 && n_O == 0 && n_S == 0) imidazole++;
-        }
-
-        if (n_hetero == 0) all_carbon++;
-        else heterocyclic++;
-
-        /* Count fused rings */
-        for (int r2 = r + 1; r2 < mol->num_rings && r2 < MAX_RINGS; r2++) {
-            const ring_t* ring2 = &mol->rings[r2];
-            if (!is_aromatic_ring(mol, ring2)) continue;
-            if (rings_fused(ring, ring2)) {
-                ring_fused_count[r]++;
-                ring_fused_count[r2]++;
-            }
-        }
+    const distance_stats_t* stats = distance_stats(mol);
+    const double* q = gasteiger_charges(mol);
+    if (!stats || !q) return -1;
+    position_t stack_atoms[128];
+    position_t* atoms = (mol->num_atoms <= 128) ? stack_atoms : calloc(mol->num_atoms, sizeof(*atoms));
+    if (!atoms) return -1;
+    if (atoms == stack_atoms) memset(atoms, 0, (size_t)mol->num_atoms * sizeof(*atoms));
+    int bonds = 0, aromatic = 0, biaryl = 0;
+    for (int k = 0; k < mol->num_bonds; k++) {
+        const bond_t* b = &mol->bonds[k];
+        const atom_t* a = &mol->atoms[b->atom1];
+        const atom_t* x = &mol->atoms[b->atom2];
+        if (a->element == ELEM_H || x->element == ELEM_H) continue;
+        bonds++;
+        aromatic += b->aromatic;
+        if (b->in_ring) continue;
+        atoms[b->atom1].attachments += a->aromatic;
+        atoms[b->atom2].attachments += x->aromatic;
+        biaryl += a->aromatic && x->aromatic && bond_get_order(b) == 1;
     }
-
-    /* Analyze fusion patterns */
-    for (int r = 0; r < mol->num_rings && r < MAX_RINGS; r++) {
-        const ring_t* ring = &mol->rings[r];
-        if (!is_aromatic_ring(mol, ring)) continue;
-
-        if (ring_fused_count[r] == 0) isolated++;
-        else if (ring_fused_count[r] == 1) {
-            /* Part of a 2-ring fused system */
-            if (ring->size == 6) {
-                /* Check if fused partner is also 6 */
-                for (int r2 = 0; r2 < mol->num_rings && r2 < MAX_RINGS; r2++) {
-                    if (r2 == r) continue;
-                    const ring_t* ring2 = &mol->rings[r2];
-                    if (is_aromatic_ring(mol, ring2) && rings_fused(ring, ring2)) {
-                        if (ring2->size == 6 && ring_fused_count[r2] == 1) {
-                            naphthalene++;
-                        } else if (ring2->size == 5) {
-                            mixed56++;
-                        }
-                    }
-                }
-            }
-        } else if (ring_fused_count[r] >= 2) {
-            polycyclic++;
-            bridged++;
-        }
+    topology_t t = {0};
+    if (!analyze_rings(mol, atoms, &t)) {
+        if (atoms != stack_atoms) free(atoms);
+        return -1;
     }
-
-    /* Avoid double counting naphthalene */
-    naphthalene /= 2;
-
-    /* Count fused system sizes */
-    /* Simplified: just count rings with fusion count */
-    for (int r = 0; r < mol->num_rings && r < MAX_RINGS; r++) {
-        if (ring_fused_count[r] == 1) fused2++;
-        else if (ring_fused_count[r] == 2) fused3++;
-        else if (ring_fused_count[r] >= 3) fused4plus++;
-    }
-    fused2 /= 2;  /* Each fusion counted twice */
-
-    /* Biphenyl - aromatic rings connected by single bond (not fused) */
-    for (int b = 0; b < mol->num_bonds; b++) {
-        const bond_t* bond = &mol->bonds[b];
-        if (!bond->aromatic && bond->type == BOND_SINGLE) {
-            bool a1_arom = is_aromatic_atom(mol, bond->atom1);
-            bool a2_arom = is_aromatic_atom(mol, bond->atom2);
-            if (a1_arom && a2_arom) biphenyl++;
-        }
-    }
-
-    /* Store ring classification */
-    int idx = 0;
-    values[idx++].d = benzene;
-    values[idx++].d = pyridine;
-    values[idx++].d = pyrimidine;
-    values[idx++].d = pyrrole;
-    values[idx++].d = furan;
-    values[idx++].d = thiophene;
-    values[idx++].d = imidazole;
-    values[idx++].d = fused2;
-    values[idx++].d = fused3;
-    values[idx++].d = fused4plus;
-    values[idx++].d = biphenyl;
-    values[idx++].d = isolated;
-    values[idx++].d = bridged;
-    values[idx++].d = mixed56;
-    values[idx++].d = all_carbon;
-    values[idx++].d = heterocyclic;
-    values[idx++].d = polycyclic;
-    values[idx++].d = naphthalene;
-    values[idx++].d = anthracene;
-    values[idx++].d = phenanthrene;
-
-    /* ====================================================================
-     * Section 2: Density & Distribution (16 descriptors, idx 20-35)
-     * ==================================================================== */
-
-    double arom_dens_atoms = (n_heavy > 0) ? (double)n_aromatic / n_heavy : 0.0;
-    double arom_dens_bonds = (mol->num_bonds > 0) ? (double)n_arom_bonds / mol->num_bonds : 0.0;
-    double arom_mass_frac = (total_mass > 0) ? arom_mass / total_mass : 0.0;
-
-    /* Count connection degrees and positions */
-    int arom_term = 0, arom_branch = 0, arom_core = 0;
-    int arom_conn_deg1 = 0, arom_conn_deg2 = 0, arom_conn_deg3 = 0;
-    int arom_N = 0, arom_O = 0, arom_S = 0, arom_mixed_hetero = 0;
-
+    int terminal = 0, branch = 0, shared = 0, conn[4] = {0};
+    int nitrogen = 0, oxygen = 0, sulfur = 0, pi = 0, substituted = 0, attachments = 0;
+    double mass = 0, all_mass = 0, area = 0, all_area = 0, overlap = 0, volume = 0;
+    double en = 0, en_sq = 0, pol = 0, ip = 0, ea = 0, pos = 0, neg = 0;
+    double estate = 0, low = INFINITY, high = -INFINITY;
     for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element == ELEM_H) continue;
-        if (!is_aromatic_atom(mol, i)) continue;
-
-        const atom_t* atom = &mol->atoms[i];
-        int non_arom_neighbors = count_non_arom_neighbors(mol, i);
-
-        if (non_arom_neighbors == 0) arom_core++;
-        else if (non_arom_neighbors == 1) arom_conn_deg1++;
-        else if (non_arom_neighbors == 2) arom_conn_deg2++;
-        else arom_conn_deg3++;
-
-        if (atom->num_neighbors == 1) arom_term++;
-        if (atom->num_neighbors >= 3) arom_branch++;
-
-        element_t elem = atom->element;
-        if (elem == ELEM_N) arom_N++;
-        else if (elem == ELEM_O) arom_O++;
-        else if (elem == ELEM_S) arom_S++;
-    }
-
-    /* Count aromatic rings with mixed heteroatoms */
-    for (int r = 0; r < mol->num_rings && r < MAX_RINGS; r++) {
-        const ring_t* ring = &mol->rings[r];
-        if (!is_aromatic_ring(mol, ring)) continue;
-        int types = 0;
-        if (count_ring_heteroatoms(mol, ring, ELEM_N) > 0) types++;
-        if (count_ring_heteroatoms(mol, ring, ELEM_O) > 0) types++;
-        if (count_ring_heteroatoms(mol, ring, ELEM_S) > 0) types++;
-        if (types >= 2) arom_mixed_hetero++;
-    }
-
-    values[idx++].d = arom_dens_atoms;
-    values[idx++].d = arom_dens_bonds;
-    values[idx++].d = arom_dens_atoms;  /* Surface approximation */
-    values[idx++].d = arom_dens_atoms;  /* Volume approximation */
-    values[idx++].d = arom_mass_frac;
-    values[idx++].d = arom_term;
-    values[idx++].d = arom_branch;
-    values[idx++].d = arom_core;
-    values[idx++].d = n_aromatic - arom_core;  /* Periphery */
-    values[idx++].d = arom_conn_deg1;
-    values[idx++].d = arom_conn_deg2;
-    values[idx++].d = arom_conn_deg3;
-    values[idx++].d = arom_N;
-    values[idx++].d = arom_O;
-    values[idx++].d = arom_S;
-    values[idx++].d = arom_mixed_hetero;
-
-    /* ====================================================================
-     * Section 3: Electronic Properties (16 descriptors, idx 36-51)
-     * ==================================================================== */
-
-    double en_sum = 0, en_mean = 0, en_var = 0;
-    double pol_sum = 0, pol_mean = 0;
-    double charge_sum = 0, charge_pos = 0, charge_neg = 0;
-    double estate_sum = 0, estate_mean = 0, estate_min = 1e10, estate_max = -1e10;
-    double ip_sum = 0, ea_sum = 0;
-    int pi_electrons = 0;
-
-    if (n_aromatic > 0) {
-        for (int i = 0; i < mol->num_atoms; i++) {
-            if (mol->atoms[i].element == ELEM_H) continue;
-            if (!is_aromatic_atom(mol, i)) continue;
-
-            double en = get_prop(mol->atoms[i].element, AROM_EN, 2.55);
-            double pol = get_prop(mol->atoms[i].element, AROM_POL, 1.76);
-            double ip = get_prop(mol->atoms[i].element, AROM_IP, 11.26);
-            double ea = get_prop(mol->atoms[i].element, AROM_EA, 1.26);
-            double charge = mol->atoms[i].charge;
-
-            /* Simplified E-State estimate */
-            int valence = 4;  /* Default for C */
-            if (mol->atoms[i].element == ELEM_N) valence = 3;
-            else if (mol->atoms[i].element == ELEM_O) valence = 2;
-            else if (mol->atoms[i].element == ELEM_S) valence = 2;
-            double estate = (valence - mol->atoms[i].num_neighbors + 1.0) / (mol->atoms[i].num_neighbors + 1.0);
-
-            en_sum += en;
-            pol_sum += pol;
-            ip_sum += ip;
-            ea_sum += ea;
-            charge_sum += charge;
-            if (charge > 0) charge_pos += charge;
-            if (charge < 0) charge_neg += fabs(charge);
-
-            estate_sum += estate;
-            if (estate < estate_min) estate_min = estate;
-            if (estate > estate_max) estate_max = estate;
-
-            /* Pi electrons: aromatic = 1 pi electron contribution per atom */
-            pi_electrons++;
+        const atom_t* a = &mol->atoms[i];
+        if (a->element == ELEM_H) continue;
+        double m = atom_mass(a, false);
+        double surface = labute_atom_area(mol, a, &overlap);
+        all_area += surface;
+        all_mass += m;
+        if (!a->aromatic) continue;
+        area += surface;
+        mass += m;
+        volume += mcgowan_atom_volume(a);
+        terminal += attached_h(mol, a) > 0;
+        branch += heavy_degree(mol, a) >= 3;
+        shared += atoms[i].membership >= 2;
+        attachments += atoms[i].attachments;
+        substituted += atoms[i].attachments > 0;
+        int degree = 0;
+        for (int j = 0; j < a->num_neighbors; j++) {
+            const atom_t* x = &mol->atoms[a->neighbors[j]];
+            degree += !x->aromatic && x->element != ELEM_H;
         }
-
-        en_mean = en_sum / n_aromatic;
-        pol_mean = pol_sum / n_aromatic;
-        estate_mean = estate_sum / n_aromatic;
-
-        /* Compute EN variance */
-        for (int i = 0; i < mol->num_atoms; i++) {
-            if (mol->atoms[i].element == ELEM_H) continue;
-            if (!is_aromatic_atom(mol, i)) continue;
-            double en = get_prop(mol->atoms[i].element, AROM_EN, 2.55);
-            en_var += (en - en_mean) * (en - en_mean);
-        }
-        en_var /= n_aromatic;
+        conn[degree < 3 ? degree : 3]++;
+        nitrogen += a->element == ELEM_N;
+        oxygen += a->element == ELEM_O;
+        sulfur += a->element == ELEM_S;
+        const elem_props_t* p = get_elem_props(a->element);
+        en += p->en;
+        en_sq += p->en * p->en;
+        pol += p->polz;
+        ip += p->ie;
+        ea += p->ea;
+        pi += a->pi_electrons;
+        if (q[i] > 0) pos += q[i];
+        else neg += q[i];
+        double e = stats->estate[i];
+        estate += e;
+        if (e < low) low = e;
+        if (e > high) high = e;
     }
-
-    if (n_aromatic == 0) {
-        estate_min = 0;
-        estate_max = 0;
-    }
-
-    values[idx++].d = en_sum;
-    values[idx++].d = en_mean;
-    values[idx++].d = en_var;
-    values[idx++].d = pol_sum;
-    values[idx++].d = pol_mean;
-    values[idx++].d = charge_sum;
-    values[idx++].d = charge_pos;
-    values[idx++].d = charge_neg;
-    values[idx++].d = estate_sum;
-    values[idx++].d = estate_mean;
-    values[idx++].d = estate_min;
-    values[idx++].d = estate_max;
-    values[idx++].d = ip_sum;
-    values[idx++].d = ea_sum;
-    values[idx++].d = arom_mass_frac;
-    values[idx++].d = pi_electrons;
-
-    /* ====================================================================
-     * Section 4: Topology & Connectivity (12 descriptors, idx 52-63)
-     * ==================================================================== */
-
-    /* Count bridges (bonds connecting aromatic systems) */
-    int bridges = biphenyl;  /* Already counted */
-
-    /* Fusion degree: average fusions per aromatic ring */
-    int arom_ring_count = 0;
-    double fusion_sum = 0;
-    int max_fused = 0;
-    for (int r = 0; r < mol->num_rings && r < MAX_RINGS; r++) {
-        if (is_aromatic_ring(mol, &mol->rings[r])) {
-            arom_ring_count++;
-            fusion_sum += ring_fused_count[r];
-            if (ring_fused_count[r] > max_fused) max_fused = ring_fused_count[r];
-        }
-    }
-    double fusion_degree = (arom_ring_count > 0) ? fusion_sum / arom_ring_count : 0.0;
-
-    /* Spiro junctions in aromatic (single atom shared) - rare */
-    int spiro_arom = 0;  /* Would need more complex detection */
-
-    /* Mean distance between aromatic systems - simplified */
-    double arom_distance = 0.0;
-
-    /* Clustering coefficient */
-    double clustering = (n_aromatic > 0) ? (double)arom_core / n_aromatic : 0.0;
-
-    /* Substitution patterns */
-    int total_substituents = arom_conn_deg1 + 2 * arom_conn_deg2 + 3 * arom_conn_deg3;
-
-    /* Ortho/meta/para - would need ring position analysis, simplified */
-    int ortho_sub = 0, meta_sub = 0, para_sub = 0;
-
-    values[idx++].d = bridges;
-    values[idx++].d = fusion_degree;
-    values[idx++].d = max_fused;
-    values[idx++].d = spiro_arom;
-    values[idx++].d = arom_distance;
-    values[idx++].d = clustering;
-    values[idx++].d = n_aromatic - arom_core;  /* Peripheral */
-    values[idx++].d = arom_core;
-    values[idx++].d = total_substituents;
-    values[idx++].d = ortho_sub;
-    values[idx++].d = meta_sub;
-    values[idx++].d = para_sub;
-
+    if (atoms != stack_atoms) free(atoms);
+    all_area += labute_h_area(overlap);
+    double total_volume = mcgowan_volume(mol);
+    double total_weight = molecule_calc_weight(mol);
+    double variance = en_sq / n - (en/n)*(en/n);
+    aromatic_motifs_t m = aromatic_motifs(mol);
+    double v[] = {
+        m.benzene, m.pyridine, m.pyrimidine, m.pyrrole, m.furan, m.thiophene, m.imidazole,
+        t.fused2, t.fused3, t.fused4, biaryl, t.isolated, t.bridged, t.mixed, t.carbon, t.count - t.carbon,
+        t.fused2 + t.fused3 + t.fused4, t.naphthalene, t.anthracene, t.phenanthrene,
+        heavy ? (double)n / heavy : 0, bonds ? (double)aromatic / bonds : 0, all_area ? area / all_area : 0,
+        total_volume ? volume / total_volume : 0, all_mass ? mass / all_mass : 0, terminal, branch, shared, n - shared,
+        conn[1], conn[2], conn[3], nitrogen, oxygen, sulfur, t.hetero_mix,
+        en, en / n, variance < 0 ? 0 : variance, pol, pol / n, pos + neg, pos, neg,
+        estate, estate / n, low, high, ip, ea, total_weight ? mass / total_weight : 0, pi,
+        biaryl, t.count ? (double)t.degree / t.count : 0, t.max_size, t.spiro, t.mean_distance, t.clustering,
+        substituted, n - substituted, attachments, t.positions[1], t.positions[2], t.positions[3]
+    };
+    _Static_assert(sizeof(v) / sizeof(*v) == NUM_AROM_DESCRIPTORS, "Aromatic count mismatch");
+    for (int i = 0; i < NUM_AROM_DESCRIPTORS; i++) values[i].d = v[i];
     return NUM_AROM_DESCRIPTORS;
 }
 
-/* ============================================================================
- * Individual Descriptor Functions with Caching
- * ============================================================================ */
-
-static _Thread_local const molecule_t* arom_cached_mol = NULL;
-static _Thread_local uint64_t arom_cached_gen = 0;
-static _Thread_local descriptor_value_t arom_cached_values[NUM_AROM_DESCRIPTORS];
-
-static inline void ensure_aromatic_computed(const molecule_t* mol) {
-    uint64_t current_gen = descriptor_cache_generation();
-    if (arom_cached_mol != mol || arom_cached_gen != current_gen) {
-        descriptors_compute_aromatic_all(mol, arom_cached_values);
-        arom_cached_mol = mol;
-        arom_cached_gen = current_gen;
-    }
-}
+DEFINE_DESCRIPTOR_CACHE(descriptors_compute_aromatic_all, NUM_AROM_DESCRIPTORS)
 
 #define DEFINE_AROM_FUNC(name, idx) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_aromatic_computed(mol); \
-    value->d = arom_cached_values[idx].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, idx, value); \
 }
 
 /* Ring Classification (20) */
@@ -610,7 +401,7 @@ void descriptors_register_aromatic(void) {
     REGISTER_AROM("Arom_Fused4Plus", "4+ ring fused aromatic systems", desc_arom_fused4plus);
     REGISTER_AROM("Arom_Biphenyl", "Biphenyl-like connected aromatics", desc_arom_biphenyl);
     REGISTER_AROM("Arom_Isolated", "Isolated aromatic rings", desc_arom_isolated);
-    REGISTER_AROM("Arom_Bridged", "Bridged aromatic systems", desc_arom_bridged);
+    REGISTER_AROM("Arom_Bridged", "Aromatic systems with multibond fusions", desc_arom_bridged);
     REGISTER_AROM("Arom_Mixed5_6", "Mixed 5-6 fused aromatics", desc_arom_mixed56);
     REGISTER_AROM("Arom_AllCarbon", "All-carbon aromatic rings", desc_arom_allcarbon);
     REGISTER_AROM("Arom_Heterocyclic", "Heteroatom aromatic rings", desc_arom_heterocyclic);
@@ -622,13 +413,13 @@ void descriptors_register_aromatic(void) {
     /* Density & Distribution */
     REGISTER_AROM("AromDens_Atoms", "Aromatic atoms / heavy atoms", desc_arom_dens_atoms);
     REGISTER_AROM("AromDens_Bonds", "Aromatic bonds / total bonds", desc_arom_dens_bonds);
-    REGISTER_AROM("AromDens_Surface", "Aromatic surface fraction", desc_arom_dens_surface);
-    REGISTER_AROM("AromDens_Volume", "Aromatic volume fraction", desc_arom_dens_volume);
-    REGISTER_AROM("AromDens_Mass", "Aromatic mass fraction", desc_arom_dens_mass);
-    REGISTER_AROM("AromDist_Terminal", "Aromatic atoms at terminals", desc_arom_dist_terminal);
-    REGISTER_AROM("AromDist_Branch", "Aromatic atoms at branches", desc_arom_dist_branch);
-    REGISTER_AROM("AromDist_Core", "Aromatic atoms in core", desc_arom_dist_core);
-    REGISTER_AROM("AromDist_Periphery", "Aromatic atoms at periphery", desc_arom_dist_periphery);
+    REGISTER_AROM("AromDens_Surface", "Aromatic Labute area / total Labute area", desc_arom_dens_surface);
+    REGISTER_AROM("AromDens_Volume", "Aromatic McGowan volume / total volume", desc_arom_dens_volume);
+    REGISTER_AROM("AromDens_Mass", "Aromatic mass / heavy-atom mass", desc_arom_dens_mass);
+    REGISTER_AROM("AromDist_Terminal", "H-bearing aromatic atoms", desc_arom_dist_terminal);
+    REGISTER_AROM("AromDist_Branch", "Aromatic atoms of heavy degree >= 3", desc_arom_dist_branch);
+    REGISTER_AROM("AromDist_Core", "Atoms in multiple aromatic rings", desc_arom_dist_core);
+    REGISTER_AROM("AromDist_Periphery", "Aromatic atoms outside ring fusions", desc_arom_dist_periphery);
     REGISTER_AROM("AromConn_Deg1", "Aromatic with 1 non-arom neighbor", desc_arom_conn_deg1);
     REGISTER_AROM("AromConn_Deg2", "Aromatic with 2 non-arom neighbors", desc_arom_conn_deg2);
     REGISTER_AROM("AromConn_Deg3", "Aromatic with 3+ non-arom neighbors", desc_arom_conn_deg3);
@@ -652,7 +443,7 @@ void descriptors_register_aromatic(void) {
     REGISTER_AROM("AromEState_Max", "Max E-State (aromatic)", desc_arom_estate_max);
     REGISTER_AROM("AromIP_Sum", "Sum of IP (aromatic)", desc_arom_ip_sum);
     REGISTER_AROM("AromEA_Sum", "Sum of EA (aromatic)", desc_arom_ea_sum);
-    REGISTER_AROM("AromMass_Frac", "Mass fraction of aromatic system", desc_arom_mass_frac);
+    REGISTER_AROM("AromMass_Frac", "Aromatic atom mass / molecular weight", desc_arom_mass_frac);
     REGISTER_AROM("AromPiElec", "Pi electrons in aromatic system", desc_arom_pi_elec);
 
     /* Topology */
@@ -660,11 +451,11 @@ void descriptors_register_aromatic(void) {
     REGISTER_AROM("AromTopo_FusionDeg", "Avg fusion degree", desc_arom_topo_fusiondeg);
     REGISTER_AROM("AromTopo_MaxFused", "Max rings in fused system", desc_arom_topo_maxfused);
     REGISTER_AROM("AromTopo_SpiroArom", "Spiro junctions in aromatics", desc_arom_topo_spiro);
-    REGISTER_AROM("AromTopo_Distance", "Mean distance between aromatics", desc_arom_topo_distance);
-    REGISTER_AROM("AromTopo_Clustering", "Aromatic clustering coefficient", desc_arom_topo_clustering);
-    REGISTER_AROM("AromTopo_Peripheral", "Aromatic on periphery", desc_arom_topo_peripheral);
-    REGISTER_AROM("AromTopo_Core", "Aromatic in core", desc_arom_topo_core);
-    REGISTER_AROM("AromTopo_Substitution", "Total substituents on aromatics", desc_arom_topo_substitution);
+    REGISTER_AROM("AromTopo_Distance", "Mean closest bond distance of disjoint aromatic rings", desc_arom_topo_distance);
+    REGISTER_AROM("AromTopo_Clustering", "Transitivity of aromatic ring fusion graph", desc_arom_topo_clustering);
+    REGISTER_AROM("AromTopo_Peripheral", "Aromatic atoms with non-ring attachments", desc_arom_topo_peripheral);
+    REGISTER_AROM("AromTopo_Core", "Aromatic atoms without non-ring attachments", desc_arom_topo_core);
+    REGISTER_AROM("AromTopo_Substitution", "Non-ring heavy bonds per aromatic endpoint", desc_arom_topo_substitution);
     REGISTER_AROM("AromTopo_OrthoSub", "Ortho-substituted positions", desc_arom_topo_ortho);
     REGISTER_AROM("AromTopo_MetaSub", "Meta-substituted positions", desc_arom_topo_meta);
     REGISTER_AROM("AromTopo_ParaSub", "Para-substituted positions", desc_arom_topo_para);

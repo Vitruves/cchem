@@ -1,291 +1,202 @@
-/**
- * @file walkcounts.c
- * @brief Molecular Walk and Path Count Descriptors
- *
- * Walk-based topological descriptors:
- * - MWC: Molecular Walk Counts at lengths 1-10
- * - SRW: Self-returning walks (closed walks)
- * - Path counts at various lengths
- * - Weighted path descriptors
- *
- * Uses adjacency matrix powers for efficient walk counting.
- * Total: 36 descriptors
- */
-
-#include "cchem/compat.h"
-#include <string.h>
-#include <stdlib.h>
+/* Walks, simple paths and cycles of the hydrogen-suppressed graph.
+ * Uses compact CSR adjacency from fast_graph_t, shared path enumeration,
+ * and exact O(n*M) 3-hop vector identities for self-returning walks SRW2..6. */
 #include <math.h>
-#include "cchem/utils/descriptors.h"
-#include "cchem/canonicalizer/molecule.h"
-#include "cchem/canonicalizer/atom.h"
-#include "cchem/canonicalizer/bond.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cache.h"
+#include "fast_linalg.h"
 
 #define NUM_WALK_DESCRIPTORS 36
-#define MAX_WALK_ATOMS 128
-#define MAX_PATH_LENGTH 10
 
-/* ============================================================================
- * Adjacency Matrix Operations
- * ============================================================================ */
+/* Bound individual high-coordination neighborhoods. A molecule-wide
+ * cutoff used to silently truncate the results on large or disconnected
+ * graphs. Even a degree-six tree visits fewer than 600,000 paths per root. */
+#define MAX_PATHS_PER_ROOT 2000000
 
-/**
- * Build adjacency matrix for heavy atoms only
- */
-static void build_adjacency(const molecule_t* mol, double* adj,
-                            int* heavy_idx, int* n_heavy) {
-    int nh = 0;
-    for (int i = 0; i < mol->num_atoms && nh < MAX_WALK_ATOMS; i++) {
-        if (mol->atoms[i].element != ELEM_H) {
-            heavy_idx[nh++] = i;
+static bool extend_path(fast_graph_t* g, uint8_t* visited, int start, int u,
+                        int length, double weight, int* remaining) {
+    visited[u] = 1;
+    int k = length + 1;
+    for (int e = g->adj_off[u]; e < g->adj_off[u + 1]; e++) {
+        int v = g->adj_to[e];
+        if (visited[v]) {
+            if (v == start && k >= 3 && k <= 6) g->cycles[k] = true;
+            continue;
         }
-    }
-    *n_heavy = nh;
-
-    /* Initialize to zero */
-    memset(adj, 0, nh * nh * sizeof(double));
-
-    /* Create reverse mapping */
-    int reverse[512];
-    memset(reverse, -1, sizeof(reverse));
-    for (int i = 0; i < nh; i++) {
-        reverse[heavy_idx[i]] = i;
-    }
-
-    /* Fill adjacency from bonds */
-    for (int b = 0; b < mol->num_bonds; b++) {
-        const bond_t* bond = &mol->bonds[b];
-        int i = reverse[bond->atom1];
-        int j = reverse[bond->atom2];
-        if (i >= 0 && j >= 0) {
-            adj[i * nh + j] = 1.0;
-            adj[j * nh + i] = 1.0;
+        if (--*remaining < 0) return false;
+        double w = weight * g->adj_bo[e];
+        /* A simple path and its reversal represent a single observation. */
+        if (v > start) {
+            g->paths[k]++;
+            g->weighted_paths[k] += w;
         }
+        if (k < 8 && !extend_path(g, visited, start, v, k, w, remaining)) return false;
     }
+    visited[u] = 0;
+    return true;
 }
 
-/**
- * Matrix multiplication: C = A * B
- */
-static void matrix_multiply(const double* A, const double* B, double* C, int n) {
-    for (int i = 0; i < n; i++) {
-        for (int j = 0; j < n; j++) {
-            double sum = 0.0;
-            for (int k = 0; k < n; k++) {
-                sum += A[i * n + k] * B[k * n + j];
+bool fast_graph_ensure_paths(fast_graph_t* g) {
+    if (!g || g->n > MAX_ATOMS) return false;
+    if (g->paths_done) return true;
+    memset(g->paths, 0, sizeof(g->paths));
+    memset(g->weighted_paths, 0, sizeof(g->weighted_paths));
+    memset(g->cycles, 0, sizeof(g->cycles));
+    g->paths[0] = g->n;
+    g->weighted_paths[0] = g->n;
+    uint8_t visited[MAX_ATOMS];
+    memset(visited, 0, (size_t)g->n);
+    for (int i = 0; i < g->n; i++) {
+        int remaining = MAX_PATHS_PER_ROOT;
+        if (!extend_path(g, visited, i, i, 0, 1., &remaining)) return false;
+    }
+    g->paths_done = true;
+    return true;
+}
+
+/* Exact self-returning walks tr(A^k) for k = 2..6 in O(n * M) using only
+ * 3 sparse hops per vertex:
+ *   v1 = A e_s,  v2 = A v1,  v3 = A v2
+ *   tr(A^2) = sum ||v1||^2,  tr(A^3) = sum v1.v2,  tr(A^4) = sum ||v2||^2,
+ *   tr(A^5) = sum v2.v3,    tr(A^6) = sum ||v3||^2. */
+static bool compute_srw_exact(const fast_graph_t* g, double closed[7]) {
+    int n = g->n;
+    const int* adj_off = g->adj_off;
+    const int* adj_to = g->adj_to;
+
+    int stack_buf[512];
+    int* buf = (n <= 128) ? stack_buf : malloc((size_t)(4 * n) * sizeof(int));
+    if (!buf) return false;
+    int* v2 = buf;
+    int* v3 = buf + n;
+    int* t2 = buf + 2 * n;
+    int* t3 = buf + 3 * n;
+    memset(v2, 0, (size_t)n * sizeof(int));
+    memset(v3, 0, (size_t)n * sizeof(int));
+
+    double srw2 = 0.0, srw3 = 0.0, srw4 = 0.0, srw5 = 0.0, srw6 = 0.0;
+    for (int s = 0; s < n; s++) {
+        int e0 = adj_off[s], e1 = adj_off[s + 1];
+        srw2 += (double)(e1 - e0);
+
+        /* v2 = A (A e_s): track touched vertices in t2 for O(deg^2) cleanup */
+        int n2 = 0;
+        for (int e = e0; e < e1; e++) {
+            int u = adj_to[e];
+            for (int f = adj_off[u]; f < adj_off[u + 1]; f++) {
+                int w = adj_to[f];
+                if (v2[w] == 0) t2[n2++] = w;
+                v2[w]++;
             }
-            C[i * n + j] = sum;
+        }
+        /* v1 . v2 */
+        for (int e = e0; e < e1; e++) srw3 += (double)v2[adj_to[e]];
+
+        /* ||v2||^2 and v3 = A v2 */
+        int n3 = 0;
+        for (int idx = 0; idx < n2; idx++) {
+            int w = t2[idx];
+            int c2 = v2[w];
+            srw4 += (double)c2 * (double)c2;
+            for (int f = adj_off[w]; f < adj_off[w + 1]; f++) {
+                int x = adj_to[f];
+                if (v3[x] == 0) t3[n3++] = x;
+                v3[x] += c2;
+            }
+        }
+        /* v2 . v3 */
+        for (int idx = 0; idx < n2; idx++) {
+            int w = t2[idx];
+            srw5 += (double)v2[w] * (double)v3[w];
+            v2[w] = 0;
+        }
+        /* ||v3||^2 and zero v3 */
+        for (int idx = 0; idx < n3; idx++) {
+            int x = t3[idx];
+            double c3 = (double)v3[x];
+            srw6 += c3 * c3;
+            v3[x] = 0;
         }
     }
+
+    closed[2] = srw2;
+    closed[3] = srw3;
+    closed[4] = srw4;
+    closed[5] = srw5;
+    closed[6] = srw6;
+    if (buf != stack_buf) free(buf);
+    return true;
 }
-
-/**
- * Sum all elements of matrix
- */
-static double matrix_sum(const double* M, int n) {
-    double sum = 0.0;
-    for (int i = 0; i < n * n; i++) {
-        sum += M[i];
-    }
-    return sum;
-}
-
-/**
- * Sum diagonal elements (trace)
- */
-static double matrix_trace(const double* M, int n) {
-    double sum = 0.0;
-    for (int i = 0; i < n; i++) {
-        sum += M[i * n + i];
-    }
-    return sum;
-}
-
-/* ============================================================================
- * Path Counting Using DFS
- * ============================================================================ */
-
-/**
- * Count simple paths of exactly length k starting from atom start
- */
-static int count_paths_dfs(const double* adj, int n, int start, int length,
-                           bool* visited, int current, int depth) {
-    if (depth == length) return 1;
-
-    int count = 0;
-    for (int next = 0; next < n; next++) {
-        if (adj[current * n + next] > 0 && !visited[next]) {
-            visited[next] = true;
-            count += count_paths_dfs(adj, n, start, length, visited, next, depth + 1);
-            visited[next] = false;
-        }
-    }
-    return count;
-}
-
-/**
- * Count all simple paths of length k in the molecule
- */
-static int count_all_paths(const double* adj, int n, int length) {
-    if (length == 0) return n;
-    if (length == 1) return (int)(matrix_sum(adj, n) / 2);
-
-    bool* visited = (bool*)alloca(n * sizeof(bool));
-    int total = 0;
-
-    for (int start = 0; start < n; start++) {
-        memset(visited, 0, n * sizeof(bool));
-        visited[start] = true;
-        total += count_paths_dfs(adj, n, start, length, visited, start, 0);
-    }
-
-    /* Each path counted twice (forward and backward) for length > 0 */
-    return total / 2;
-}
-
-/* ============================================================================
- * Batch Computation
- * ============================================================================ */
 
 int descriptors_compute_walk_all(const molecule_t* mol, descriptor_value_t* values) {
     if (!mol || !values) return -1;
+    fast_graph_t* g = fast_graph_get(mol);
+    if (!g) return -1;
 
-    for (int i = 0; i < NUM_WALK_DESCRIPTORS; i++) {
-        values[i].d = 0.0;
-    }
+    bool paths_ok = fast_graph_ensure_paths(g);
+    double closed[7] = {0};
+    double MWC[11] = {0};
+    int n_heavy = g->n;
 
-    int n_heavy;
-    int heavy_idx[MAX_WALK_ATOMS];
+    if (n_heavy > 0) {
+        const int* adj_off = g->adj_off;
+        const int* adj_to = g->adj_to;
 
-    /* Check molecule size */
-    int n_check = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) n_check++;
-    }
-    if (n_check == 0 || n_check > MAX_WALK_ATOMS) return NUM_WALK_DESCRIPTORS;
+        if (!compute_srw_exact(g, closed)) return -1;
 
-    /* Build adjacency matrix */
-    double* adj = (double*)alloca(MAX_WALK_ATOMS * MAX_WALK_ATOMS * sizeof(double));
-    double* power = (double*)alloca(MAX_WALK_ATOMS * MAX_WALK_ATOMS * sizeof(double));
-    double* temp = (double*)alloca(MAX_WALK_ATOMS * MAX_WALK_ATOMS * sizeof(double));
+        double stack_w[256];
+        double* wbuf = (n_heavy <= 128) ? stack_w : malloc((size_t)(2 * n_heavy) * sizeof(double));
+        if (!wbuf) return -1;
+        double* cur = wbuf;
+        double* nxt = wbuf + n_heavy;
+        for (int i = 0; i < n_heavy; i++) cur[i] = 1.0;
 
-    build_adjacency(mol, adj, heavy_idx, &n_heavy);
-
-    if (n_heavy == 0) return NUM_WALK_DESCRIPTORS;
-
-    /* Molecular Walk Counts: A^k gives walks of length k */
-    double MWC[MAX_PATH_LENGTH + 1];
-    double SRW[MAX_PATH_LENGTH + 1];  /* Self-returning walks (trace of A^k) */
-
-    /* A^0 = I */
-    MWC[0] = n_heavy;
-    SRW[0] = n_heavy;
-
-    /* A^1 = A */
-    memcpy(power, adj, n_heavy * n_heavy * sizeof(double));
-    MWC[1] = matrix_sum(power, n_heavy);
-    SRW[1] = matrix_trace(power, n_heavy);
-
-    /* A^k = A^(k-1) * A for k >= 2 */
-    for (int k = 2; k <= MAX_PATH_LENGTH; k++) {
-        matrix_multiply(power, adj, temp, n_heavy);
-        memcpy(power, temp, n_heavy * n_heavy * sizeof(double));
-        MWC[k] = matrix_sum(power, n_heavy);
-        SRW[k] = matrix_trace(power, n_heavy);
-    }
-
-    /* Simple path counts (more expensive, limit to small lengths) */
-    double PC[8];
-    for (int k = 0; k <= 7; k++) {
-        if (n_heavy <= 64) {  /* Only compute for smaller molecules */
-            PC[k] = count_all_paths(adj, n_heavy, k);
-        } else {
-            PC[k] = 0.0;
+        for (int k = 1; k <= 10; k++) {
+            double total_k = 0.0;
+            for (int i = 0; i < n_heavy; i++) {
+                double sum = 0.0;
+                for (int e = adj_off[i]; e < adj_off[i + 1]; e++) {
+                    sum += cur[adj_to[e]];
+                }
+                nxt[i] = sum;
+                total_k += sum;
+            }
+            MWC[k] = total_k;
+            double* tmp = cur; cur = nxt; nxt = tmp;
         }
+        if (wbuf != stack_w) free(wbuf);
     }
-
-    /* Weighted walk counts */
-    double total_mwc = 0.0;
-    double weighted_mwc = 0.0;
-    for (int k = 1; k <= MAX_PATH_LENGTH; k++) {
-        total_mwc += MWC[k];
-        weighted_mwc += MWC[k] / k;  /* Weight by 1/length */
-    }
-
-    /* Average walk length (weighted mean) */
-    double avg_walk = 0.0;
-    double walk_sum = 0.0;
-    for (int k = 1; k <= MAX_PATH_LENGTH; k++) {
-        avg_walk += k * MWC[k];
-        walk_sum += MWC[k];
-    }
-    if (walk_sum > 0) avg_walk /= walk_sum;
-
-    /* Store results */
     int idx = 0;
-
-    /* Walk counts at lengths 1-10 */
+    double total = 0, weighted = 0, length_sum = 0;
     for (int k = 1; k <= 10; k++) {
-        values[idx++].d = MWC[k];  /* 0-9: MWC1-MWC10 */
+        values[idx++].d = MWC[k];
+        total += MWC[k];
+        weighted += MWC[k] / k;
+        length_sum += MWC[k] * k;
     }
-
-    /* Self-returning walks at lengths 2,4,6,8,10 (odd lengths are 0 for bipartite) */
-    values[idx++].d = SRW[2];   /* 10: SRW2 */
-    values[idx++].d = SRW[3];   /* 11: SRW3 */
-    values[idx++].d = SRW[4];   /* 12: SRW4 */
-    values[idx++].d = SRW[5];   /* 13: SRW5 */
-    values[idx++].d = SRW[6];   /* 14: SRW6 */
-
-    /* Path counts at lengths 1-7 */
-    for (int k = 1; k <= 7; k++) {
-        values[idx++].d = PC[k];  /* 15-21: PC1-PC7 */
-    }
-
-    /* Summary statistics */
-    values[idx++].d = total_mwc;     /* 22: TotalMWC */
-    values[idx++].d = weighted_mwc;  /* 23: WeightedMWC */
-    values[idx++].d = avg_walk;      /* 24: AvgWalkLength */
-    values[idx++].d = MWC[2] > 0 ? MWC[3] / MWC[2] : 0.0;  /* 25: MWC3/MWC2 ratio */
-    values[idx++].d = MWC[1] > 0 ? sqrt(MWC[2] / MWC[1]) : 0.0;  /* 26: sqrt(MWC2/MWC1) */
-
-    /* Cyclic walk indicators */
-    values[idx++].d = SRW[3] > 0 ? 1.0 : 0.0;   /* 27: Has 3-cycles */
-    values[idx++].d = SRW[4] > 0 ? 1.0 : 0.0;   /* 28: Has 4-cycles */
-    values[idx++].d = SRW[5] > 0 ? 1.0 : 0.0;   /* 29: Has 5-cycles */
-    values[idx++].d = SRW[6] > 0 ? 1.0 : 0.0;   /* 30: Has 6-cycles */
-
-    /* Normalized walks */
-    values[idx++].d = n_heavy > 0 ? MWC[2] / n_heavy : 0.0;  /* 31: MWC2 per atom */
-    values[idx++].d = n_heavy > 0 ? MWC[3] / n_heavy : 0.0;  /* 32: MWC3 per atom */
-    values[idx++].d = n_heavy > 0 ? total_mwc / n_heavy : 0.0;  /* 33: Total MWC per atom */
-
-    /* Log walks (for scale invariance) */
-    values[idx++].d = MWC[2] > 0 ? log(MWC[2] + 1) : 0.0;  /* 34: log(MWC2+1) */
-    values[idx++].d = total_mwc > 0 ? log(total_mwc + 1) : 0.0;  /* 35: log(TotalMWC+1) */
-
-    return NUM_WALK_DESCRIPTORS;
+    for (int k = 2; k <= 6; k++) values[idx++].d = closed[k];
+    for (int k = 1; k <= 7; k++) values[idx++].d = paths_ok ? (double)g->paths[k] : NAN;
+    values[idx++].d = total;
+    values[idx++].d = weighted;
+    values[idx++].d = total ? length_sum / total : 0;
+    values[idx++].d = MWC[2] ? MWC[3] / MWC[2] : 0;
+    values[idx++].d = MWC[1] ? sqrt(MWC[2] / MWC[1]) : 0;
+    for (int k = 3; k <= 6; k++) values[idx++].d = paths_ok ? (double)g->cycles[k] : NAN;
+    values[idx++].d = n_heavy ? MWC[2] / n_heavy : 0;
+    values[idx++].d = n_heavy ? MWC[3] / n_heavy : 0;
+    values[idx++].d = n_heavy ? total / n_heavy : 0;
+    values[idx++].d = log1p(MWC[2]);
+    values[idx++].d = log1p(total);
+    return idx;
 }
 
-/* ============================================================================
- * Individual Descriptor Functions with Caching
- * ============================================================================ */
-
-static _Thread_local const molecule_t* walk_cached_mol = NULL;
-static _Thread_local descriptor_value_t walk_cached_values[NUM_WALK_DESCRIPTORS];
-
-static inline void ensure_walk_computed(const molecule_t* mol) {
-    if (walk_cached_mol != mol) {
-        descriptors_compute_walk_all(mol, walk_cached_values);
-        walk_cached_mol = mol;
-    }
-}
+DEFINE_DESCRIPTOR_CACHE(descriptors_compute_walk_all, NUM_WALK_DESCRIPTORS)
 
 #define DEFINE_WALK_FUNC(name, idx) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_walk_computed(mol); \
-    value->d = walk_cached_values[idx].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, idx, value); \
 }
 
 DEFINE_WALK_FUNC(mwc1, 0)

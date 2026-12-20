@@ -279,6 +279,37 @@ TEST(complex_molecule) {
     tests_passed++;
 }
 
+TEST(symmetric_polycycles_and_cages) {
+    /* Permutation invariance and round-trip stability on highly symmetric cages/polycycles */
+    ASSERT_TRUE(same_canonical("C1C2CC3CC1CC(C2)C3", "C1C3CC2CC(CC1C2)C3"));       /* adamantane */
+    ASSERT_TRUE(same_canonical("C12C3C4C1C5C2C3C45", "C12C3C4C2C5C1C3C54"));       /* cubane */
+    ASSERT_TRUE(same_canonical("c1cc2ccc3cccc4ccc(c1)c2c34",
+                               "c12ccc4cccc3ccc(ccc1)c2c34"));                     /* pyrene */
+    ASSERT_TRUE(same_canonical("c1ccc2c(c1)c3ccccc3c4ccccc24",
+                               "c4c3c1ccccc1c2ccccc2c3ccc4"));                     /* triphenylene */
+    ASSERT_TRUE(same_canonical(
+        "CCC(=O)N1C2C3N(C(=O)CC)C1C1N(C(=O)CC)C(C(N1C(=O)CC)N3C(=O)CC)N2C(=O)CC",
+        "CCC(=O)N1C4C2N(C(=O)CC)C1C3N(C(=O)CC)C(C(N2C(=O)CC)N3C(=O)CC)N4C(=O)CC")); /* CL-20 cage */
+
+    /* Redundant brackets normalize to standard organic subset, radicals stay distinct */
+    ASSERT_TRUE(same_canonical("[CH4]", "C"));
+    ASSERT_TRUE(same_canonical("C[CH2]C", "CCC"));
+    ASSERT_FALSE(same_canonical("[CH3]", "C"));
+
+    /* Normalization of pentavalent azide and hypervalent aromatic S(IV) */
+    ASSERT_TRUE(same_canonical("CSC1=NC(=NC(=N1)N=[N]#N)NC(C)C",
+                               "CSc1nc(N=[N+]=[N-])nc(NC(C)C)n1"));
+    ASSERT_TRUE(same_canonical("C(C1)Cc2n[o]s3c2c1n[o]3",
+                               "C1CC2=NOS3=C2C(=NO3)C1"));
+
+    /* Large molecule (>256 atoms) heap path */
+    char big1[320], big2[320];
+    memset(big1, 'C', 300); big1[300] = 'O'; big1[301] = '\0';
+    big2[0] = 'O'; memset(big2 + 1, 'C', 300); big2[301] = '\0';
+    ASSERT_TRUE(same_canonical(big1, big2));
+    tests_passed++;
+}
+
 int main(void) {
     printf("Running canonicalization tests...\n\n");
 
@@ -304,6 +335,7 @@ int main(void) {
     RUN_TEST(phenol);
     RUN_TEST(determinism);
     RUN_TEST(complex_molecule);
+    RUN_TEST(symmetric_polycycles_and_cages);
 
     printf("\n");
     printf("Tests passed: %d\n", tests_passed);

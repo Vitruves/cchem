@@ -86,8 +86,10 @@ cchem_status_t splitter_parse_ratios(const char* ratio_str, double* ratios, int*
 /**
  * @brief Extract Murcko scaffold from molecule
  *
- * Computes the Murcko scaffold (ring systems + linkers) of a molecule.
- * The scaffold is returned as a canonical SMILES string.
+ * Computes the Murcko scaffold (rings, linkers and exocyclic =X) of a molecule.
+ * The scaffold is returned as a canonical SMILES string without stereochemistry.
+ * Acyclic molecules have an empty scaffold. A short buffer returns
+ * CCHEM_ERROR_INVALID_INPUT instead of a partial scaffold.
  *
  * @param mol Input molecule
  * @param scaffold_buf Buffer for scaffold SMILES

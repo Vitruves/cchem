@@ -1,396 +1,68 @@
-/**
- * @file atompairs_ext.c
- * @brief Extended Atom Pair Descriptors - Detailed topological pair analysis
- *
- * Categories:
- * 1. Aromatic-Aliphatic Pairs (14 descriptors)
- *    - Aromatic-aromatic pairs at distance 1-7
- *    - Aromatic-aliphatic pairs at distance 1-7
- *
- * 2. Degree-Based Pairs (14 descriptors)
- *    - Terminal-terminal, terminal-branch, branch-branch pairs
- *
- * 3. Charge-Based Pairs (14 descriptors)
- *    - Positive-positive, negative-negative, positive-negative pairs
- *
- * 4. Ring-Based Pairs (14 descriptors)
- *    - Ring-ring, ring-chain, chain-chain pairs at various distances
- *
- * Total: 56 descriptors
- */
-
-#include "cchem/compat.h"
+/* Pair counts on the hydrogen-suppressed graph. Use the same charges
+ * as the PEOE surface bins. The charge cutoffs are ±0.05 electrons. */
 #include <string.h>
-#include <stdlib.h>
-#include <math.h>
-#include "cchem/utils/descriptors.h"
-#include "cchem/canonicalizer/molecule.h"
-#include "cchem/canonicalizer/atom.h"
-#include "cchem/canonicalizer/bond.h"
+#include "cache.h"
+#include "charges.h"
+#include "fast_linalg.h"
 
-/* Total atom pair extension descriptors */
-#define NUM_APEXT_DESCRIPTORS 56
-
-/* Maximum atoms for stack allocation */
-#define MAX_ATOMS_STACK 256
-
-/* Maximum path length for BFS */
-#define MAX_PATH_LEN 8
-
-/* ============================================================================
- * BFS Distance Matrix Computation
- * ============================================================================ */
-
-static void compute_distance_matrix(const molecule_t* mol,
-                                     int n_heavy, int* reverse_map, int* dist) {
-    /* Initialize distances to infinity */
-    for (int i = 0; i < n_heavy * n_heavy; i++) {
-        dist[i] = 9999;
-    }
-    for (int i = 0; i < n_heavy; i++) {
-        dist[i * n_heavy + i] = 0;
-    }
-
-    /* Set distance 1 for bonded atoms */
-    for (int b = 0; b < mol->num_bonds; b++) {
-        const bond_t* bond = &mol->bonds[b];
-        int i = reverse_map[bond->atom1];
-        int j = reverse_map[bond->atom2];
-        if (i >= 0 && j >= 0) {
-            dist[i * n_heavy + j] = 1;
-            dist[j * n_heavy + i] = 1;
-        }
-    }
-
-    /* Floyd-Warshall for shortest paths */
-    for (int k = 0; k < n_heavy; k++) {
-        for (int i = 0; i < n_heavy; i++) {
-            for (int j = 0; j < n_heavy; j++) {
-                if (dist[i * n_heavy + k] + dist[k * n_heavy + j] < dist[i * n_heavy + j]) {
-                    dist[i * n_heavy + j] = dist[i * n_heavy + k] + dist[k * n_heavy + j];
-                }
-            }
-        }
-    }
-}
-
-/* ============================================================================
- * Atom Classification Helpers
- * ============================================================================ */
-
-/* Check if atom is aromatic (using atom's aromatic flag) */
-static bool is_aromatic(const molecule_t* mol, int atom_idx) {
-    return mol->atoms[atom_idx].aromatic;
-}
-
-/* Check if atom is in any ring */
-static bool is_ring_atom(const molecule_t* mol, int atom_idx) {
-    for (int r = 0; r < mol->num_rings && r < MAX_RINGS; r++) {
-        const ring_t* ring = &mol->rings[r];
-        for (int i = 0; i < ring->size; i++) {
-            if (ring->atoms[i] == atom_idx) return true;
-        }
-    }
-    return false;
-}
-
-/* Get atom degree (non-H neighbors) */
-static int get_heavy_degree(const molecule_t* mol, int atom_idx) {
-    const atom_t* atom = &mol->atoms[atom_idx];
-    int degree = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element != ELEM_H) {
-            degree++;
-        }
-    }
-    return degree;
-}
-
-/* Check if terminal (degree 1) */
-static bool is_terminal(const molecule_t* mol, int atom_idx) {
-    return get_heavy_degree(mol, atom_idx) == 1;
-}
-
-/* Check if branch point (degree >= 3) */
-static bool is_branch(const molecule_t* mol, int atom_idx) {
-    return get_heavy_degree(mol, atom_idx) >= 3;
-}
-
-/* Estimate partial charge (simplified) */
-static double get_partial_charge(const molecule_t* mol, int atom_idx) {
-    const atom_t* atom = &mol->atoms[atom_idx];
-    /* Use formal charge if set */
-    if (atom->charge != 0) return atom->charge;
-
-    /* Simple electronegativity-based estimate */
-    element_t elem = atom->element;
-    switch (elem) {
-        case ELEM_N: return -0.3;
-        case ELEM_O: return -0.4;
-        case ELEM_F: return -0.3;
-        case ELEM_Cl: return -0.2;
-        case ELEM_S: return -0.1;
-        case ELEM_C: return 0.0;
-        default: return 0.0;
-    }
-}
-
-/* ============================================================================
- * Main Computation
- * ============================================================================ */
+enum {
+    AROM_AROM, AROM_ALIP = AROM_AROM + 7, TERM = AROM_ALIP + 7,
+    TERM_BRANCH = TERM + 4, BRANCH = TERM_BRANCH + 4, BRANCH_CORE = BRANCH + 3,
+    POS = BRANCH_CORE + 3, NEG = POS + 4, MIXED = NEG + 4,
+    RING_RING = MIXED + 6, RING_CHAIN = RING_RING + 5, CHAIN_CHAIN = RING_CHAIN + 5,
+    NUM_APEXT_DESCRIPTORS = CHAIN_CHAIN + 4
+};
 
 int descriptors_compute_atompairs_ext_all(const molecule_t* mol, descriptor_value_t* values) {
     if (!mol || !values) return -1;
-
-    for (int i = 0; i < NUM_APEXT_DESCRIPTORS; i++) {
-        values[i].d = 0.0;
-    }
-
-    /* Count and index heavy atoms */
-    int n_heavy = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) n_heavy++;
-    }
-
-    if (n_heavy < 2) return NUM_APEXT_DESCRIPTORS;
-
-    /* Allocate arrays */
-    bool heap_alloc = (n_heavy > MAX_ATOMS_STACK);
-    int* heavy_idx;
-    int* reverse_map;
-    int* dist;
-    bool* is_arom;
-    bool* is_ring;
-    bool* is_term;
-    bool* is_br;
-    double* charges;
-
-    size_t arr_size = n_heavy * sizeof(int);
-    size_t map_size = mol->num_atoms * sizeof(int);
-    size_t dist_size = n_heavy * n_heavy * sizeof(int);
-    size_t bool_size = n_heavy * sizeof(bool);
-    size_t dbl_size = n_heavy * sizeof(double);
-
-    if (heap_alloc) {
-        heavy_idx = (int*)malloc(arr_size);
-        reverse_map = (int*)malloc(map_size);
-        dist = (int*)malloc(dist_size);
-        is_arom = (bool*)malloc(bool_size);
-        is_ring = (bool*)malloc(bool_size);
-        is_term = (bool*)malloc(bool_size);
-        is_br = (bool*)malloc(bool_size);
-        charges = (double*)malloc(dbl_size);
-        if (!heavy_idx || !reverse_map || !dist || !is_arom || !is_ring ||
-            !is_term || !is_br || !charges) {
-            free(heavy_idx); free(reverse_map); free(dist);
-            free(is_arom); free(is_ring); free(is_term); free(is_br); free(charges);
-            return -1;
-        }
-    } else {
-        heavy_idx = (int*)alloca(arr_size);
-        reverse_map = (int*)alloca(map_size);
-        dist = (int*)alloca(dist_size);
-        is_arom = (bool*)alloca(bool_size);
-        is_ring = (bool*)alloca(bool_size);
-        is_term = (bool*)alloca(bool_size);
-        is_br = (bool*)alloca(bool_size);
-        charges = (double*)alloca(dbl_size);
-    }
-
-    /* Build heavy atom index and reverse map */
-    memset(reverse_map, -1, map_size);
-    int idx = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) {
-            heavy_idx[idx] = i;
-            reverse_map[i] = idx;
-            idx++;
-        }
-    }
-
-    /* Compute distance matrix */
-    compute_distance_matrix(mol, n_heavy, reverse_map, dist);
-
-    /* Classify all heavy atoms */
-    for (int i = 0; i < n_heavy; i++) {
-        int atom_idx = heavy_idx[i];
-        is_arom[i] = is_aromatic(mol, atom_idx);
-        is_ring[i] = is_ring_atom(mol, atom_idx);
-        is_term[i] = is_terminal(mol, atom_idx);
-        is_br[i] = is_branch(mol, atom_idx);
-        charges[i] = get_partial_charge(mol, atom_idx);
-    }
-
-    /* ====================================================================
-     * Section 1: Aromatic-Aliphatic Pairs (14 descriptors, idx 0-13)
-     * ==================================================================== */
-
-    /* AP_AromArom at distance 1-7 */
-    int arom_arom[7] = {0};
-    /* AP_AromAlip at distance 1-7 */
-    int arom_alip[7] = {0};
-
-    for (int i = 0; i < n_heavy; i++) {
-        for (int j = i + 1; j < n_heavy; j++) {
-            int d = dist[i * n_heavy + j];
-            if (d >= 1 && d <= 7) {
-                if (is_arom[i] && is_arom[j]) {
-                    arom_arom[d - 1]++;
-                } else if ((is_arom[i] && !is_arom[j]) || (!is_arom[i] && is_arom[j])) {
-                    arom_alip[d - 1]++;
-                }
+    memset(values, 0, NUM_APEXT_DESCRIPTORS * sizeof(*values));
+    if (mol->num_atoms < 2) return NUM_APEXT_DESCRIPTORS;
+    const double* q = gasteiger_charges(mol);
+    if (!q) return -1;
+    fast_graph_t* g = fast_graph_get(mol);
+    if (!g || !fast_graph_ensure_bfs(g)) return -1;
+    int nh = g->n;
+    for (int hi = 0; hi < nh; hi++) {
+        int i = g->h2a[hi];
+        const atom_t* a = &mol->atoms[i];
+        int x = g->deg[hi];
+        double qi = q[i];
+        const int16_t* row = g->dist + (size_t)hi * (size_t)nh;
+        for (int hj = hi + 1; hj < nh; hj++) {
+            int d = row[hj];
+            if ((unsigned)(d - 1) >= 7u) continue;
+            int j = g->h2a[hj];
+            const atom_t* b = &mol->atoms[j];
+            double qj = q[j];
+            descriptor_value_t* at = values + d - 1;
+            if (a->aromatic && b->aromatic) at[AROM_AROM].d++;
+            if (a->aromatic != b->aromatic) at[AROM_ALIP].d++;
+            if (d <= 6 && ((qi > 0.05 && qj < -0.05) ||
+                           (qj > 0.05 && qi < -0.05))) at[MIXED].d++;
+            if (d <= 5) {
+                if (a->ring_count && b->ring_count) at[RING_RING].d++;
+                else if (a->ring_count || b->ring_count) at[RING_CHAIN].d++;
+                else if (d <= 4) at[CHAIN_CHAIN].d++;
+            }
+            if (d <= 4) {
+                int y = g->deg[hj];
+                if (qi > 0.05 && qj > 0.05) at[POS].d++;
+                if (qi < -0.05 && qj < -0.05) at[NEG].d++;
+                if (x == 1 && y == 1) at[TERM].d++;
+                if ((x == 1 && y >= 3) || (y == 1 && x >= 3)) at[TERM_BRANCH].d++;
+                if (d <= 3 && x >= 3 && y >= 3) at[BRANCH].d++;
+                if (d <= 3 && ((x == 2 && y >= 3) || (y == 2 && x >= 3))) at[BRANCH_CORE].d++;
             }
         }
     }
-
-    int out_idx = 0;
-    for (int d = 0; d < 7; d++) values[out_idx++].d = arom_arom[d];
-    for (int d = 0; d < 7; d++) values[out_idx++].d = arom_alip[d];
-
-    /* ====================================================================
-     * Section 2: Degree-Based Pairs (14 descriptors, idx 14-27)
-     * ==================================================================== */
-
-    /* Terminal-terminal at distance 1-4 */
-    int term_term[4] = {0};
-    /* Terminal-branch at distance 1-4 */
-    int term_branch[4] = {0};
-    /* Branch-branch at distance 1-3 */
-    int branch_branch[3] = {0};
-    /* Branch-core at distance 1-3 (core = degree 2) */
-    int branch_core[3] = {0};
-
-    for (int i = 0; i < n_heavy; i++) {
-        for (int j = i + 1; j < n_heavy; j++) {
-            int d = dist[i * n_heavy + j];
-            if (d >= 1 && d <= 4) {
-                if (is_term[i] && is_term[j]) {
-                    term_term[d - 1]++;
-                }
-                if ((is_term[i] && is_br[j]) || (is_br[i] && is_term[j])) {
-                    term_branch[d - 1]++;
-                }
-            }
-            if (d >= 1 && d <= 3) {
-                if (is_br[i] && is_br[j]) {
-                    branch_branch[d - 1]++;
-                }
-                /* Core = not terminal and not branch */
-                bool core_i = !is_term[i] && !is_br[i];
-                bool core_j = !is_term[j] && !is_br[j];
-                if ((is_br[i] && core_j) || (core_i && is_br[j])) {
-                    branch_core[d - 1]++;
-                }
-            }
-        }
-    }
-
-    for (int d = 0; d < 4; d++) values[out_idx++].d = term_term[d];
-    for (int d = 0; d < 4; d++) values[out_idx++].d = term_branch[d];
-    for (int d = 0; d < 3; d++) values[out_idx++].d = branch_branch[d];
-    for (int d = 0; d < 3; d++) values[out_idx++].d = branch_core[d];
-
-    /* ====================================================================
-     * Section 3: Charge-Based Pairs (14 descriptors, idx 28-41)
-     * ==================================================================== */
-
-    /* Positive-positive at distance 1-4 */
-    int pos_pos[4] = {0};
-    /* Negative-negative at distance 1-4 */
-    int neg_neg[4] = {0};
-    /* Positive-negative at distance 1-6 */
-    int pos_neg[6] = {0};
-
-    for (int i = 0; i < n_heavy; i++) {
-        for (int j = i + 1; j < n_heavy; j++) {
-            int d = dist[i * n_heavy + j];
-            bool pos_i = charges[i] > 0.05;
-            bool neg_i = charges[i] < -0.05;
-            bool pos_j = charges[j] > 0.05;
-            bool neg_j = charges[j] < -0.05;
-
-            if (d >= 1 && d <= 4) {
-                if (pos_i && pos_j) pos_pos[d - 1]++;
-                if (neg_i && neg_j) neg_neg[d - 1]++;
-            }
-            if (d >= 1 && d <= 6) {
-                if ((pos_i && neg_j) || (neg_i && pos_j)) {
-                    pos_neg[d - 1]++;
-                }
-            }
-        }
-    }
-
-    for (int d = 0; d < 4; d++) values[out_idx++].d = pos_pos[d];
-    for (int d = 0; d < 4; d++) values[out_idx++].d = neg_neg[d];
-    for (int d = 0; d < 6; d++) values[out_idx++].d = pos_neg[d];
-
-    /* ====================================================================
-     * Section 4: Ring-Based Pairs (14 descriptors, idx 42-55)
-     * ==================================================================== */
-
-    /* Ring-ring at distance 1-5 */
-    int ring_ring[5] = {0};
-    /* Ring-chain at distance 1-5 */
-    int ring_chain[5] = {0};
-    /* Chain-chain at distance 1-4 */
-    int chain_chain[4] = {0};
-
-    for (int i = 0; i < n_heavy; i++) {
-        for (int j = i + 1; j < n_heavy; j++) {
-            int d = dist[i * n_heavy + j];
-
-            if (d >= 1 && d <= 5) {
-                if (is_ring[i] && is_ring[j]) {
-                    ring_ring[d - 1]++;
-                }
-                if ((is_ring[i] && !is_ring[j]) || (!is_ring[i] && is_ring[j])) {
-                    ring_chain[d - 1]++;
-                }
-            }
-            if (d >= 1 && d <= 4) {
-                if (!is_ring[i] && !is_ring[j]) {
-                    chain_chain[d - 1]++;
-                }
-            }
-        }
-    }
-
-    for (int d = 0; d < 5; d++) values[out_idx++].d = ring_ring[d];
-    for (int d = 0; d < 5; d++) values[out_idx++].d = ring_chain[d];
-    for (int d = 0; d < 4; d++) values[out_idx++].d = chain_chain[d];
-
-    if (heap_alloc) {
-        free(heavy_idx); free(reverse_map); free(dist);
-        free(is_arom); free(is_ring); free(is_term); free(is_br); free(charges);
-    }
-
     return NUM_APEXT_DESCRIPTORS;
 }
 
-/* ============================================================================
- * Individual Descriptor Functions with Caching
- * ============================================================================ */
-
-static _Thread_local const molecule_t* apext_cached_mol = NULL;
-static _Thread_local uint64_t apext_cached_gen = 0;
-static _Thread_local descriptor_value_t apext_cached_values[NUM_APEXT_DESCRIPTORS];
-
-static inline void ensure_apext_computed(const molecule_t* mol) {
-    uint64_t current_gen = descriptor_cache_generation();
-    if (apext_cached_mol != mol || apext_cached_gen != current_gen) {
-        descriptors_compute_atompairs_ext_all(mol, apext_cached_values);
-        apext_cached_mol = mol;
-        apext_cached_gen = current_gen;
-    }
-}
+DEFINE_DESCRIPTOR_CACHE(descriptors_compute_atompairs_ext_all, NUM_APEXT_DESCRIPTORS)
 
 #define DEFINE_APEXT_FUNC(name, idx) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_apext_computed(mol); \
-    value->d = apext_cached_values[idx].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, idx, value); \
 }
 
 /* Aromatic-Aromatic pairs (7) */

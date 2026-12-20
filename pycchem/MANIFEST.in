@@ -1,5 +1,9 @@
 include README.md
 include LICENSE
+include LICENSE-RDKit.txt
 include pyproject.toml
 recursive-include src *.py
 recursive-include tests *.py
+recursive-exclude ../src *.c
+include LICENSE-Mordred.txt
+include LICENSE-xxHash.txt

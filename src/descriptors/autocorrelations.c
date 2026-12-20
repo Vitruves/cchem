@@ -1,734 +1,195 @@
-/**
- * @file autocorrelations.c
- * @brief Broto-Moreau Autocorrelation Descriptors
- *
- * Implements 2D autocorrelation descriptors based on topological distance.
- * ATS_d(p) = Σ p_i * p_j for all pairs (i,j) where topological distance d(i,j) = d
- *
- * Properties computed:
- * - ATSm: Atomic mass weighted
- * - ATSv: Van der Waals volume weighted
- * - ATSe: Electronegativity weighted (Sanderson)
- * - ATSp: Polarizability weighted
- * - ATSi: Ionization potential weighted
- * - ATSc: Charge weighted (Gasteiger partial charges)
- *
- * For each property, distances 0-8 are computed (lag 0 = sum of squared properties).
- * Total: 6 properties × 9 lags = 54 descriptors
- *
- * Optimized for speed using BFS-based distance matrix computation.
- */
-
-#include "cchem/compat.h"
-#include <string.h>
-#include <stdlib.h>
+/* Heavy-atom Broto–Moreau autocorrelations. Each unordered pair
+ * contributes once at its shortest topological separation. Lag zero
+ * consists of the self products. Empty bins and normalized statistics
+ * with no variance use zero. */
 #include <math.h>
-#include "cchem/utils/descriptors.h"
-#include "cchem/canonicalizer/molecule.h"
-#include "cchem/canonicalizer/atom.h"
-#include "cchem/canonicalizer/bond.h"
+#include <stdlib.h>
+#include <string.h>
+#include "cache.h"
+#include "charges.h"
+#include "distances.h"
+#include "fast_linalg.h"
+#include "properties.h"
 
-/* ============================================================================
- * Physical Constants for Atomic Properties
- * ============================================================================ */
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define AC_HAVE_NEON 1
+#else
+#define AC_HAVE_NEON 0
+#endif
 
-/* Maximum topological distance (lag) to compute */
-#define MAX_LAG 8
-
-/* Number of properties */
-#define NUM_PROPERTIES 6
-
-/* Number of lags (0-8) */
-#define NUM_LAGS 9
-
-/* Autocorrelation types:
- * ATS:  Broto-Moreau - 6 props × 9 lags = 54
- * AATS: Average ATS  - 6 props × 8 lags = 48 (no lag 0)
- * ATSC: Centered     - 6 props × 8 lags = 48 (no lag 0)
- * MATS: Moran        - 6 props × 8 lags = 48 (no lag 0)
- * GATS: Geary        - 6 props × 8 lags = 48 (no lag 0)
- * Total: 54 + 48*4 = 246 descriptors
- */
-#define NUM_ATS_DESCRIPTORS  54
-#define NUM_AATS_DESCRIPTORS 48
-#define NUM_ATSC_DESCRIPTORS 48
-#define NUM_MATS_DESCRIPTORS 48
-#define NUM_GATS_DESCRIPTORS 48
-#define NUM_AUTOCORR_DESCRIPTORS 246
-
-/* Maximum atoms for stack-allocated distance matrix */
-#define MAX_ATOMS_STACK 256
-
-/* Atomic masses (Da) */
-static const double ATOMIC_MASS[] = {
-    [ELEM_H]  = 1.008,
-    [ELEM_C]  = 12.011,
-    [ELEM_N]  = 14.007,
-    [ELEM_O]  = 15.999,
-    [ELEM_F]  = 18.998,
-    [ELEM_P]  = 30.974,
-    [ELEM_S]  = 32.065,
-    [ELEM_Cl] = 35.453,
-    [ELEM_Br] = 79.904,
-    [ELEM_I]  = 126.904,
-    [ELEM_Si] = 28.086,
-    [ELEM_B]  = 10.811,
-    [ELEM_Se] = 78.96,
-    [ELEM_As] = 74.922,
+enum {
+    PROPS = 6, LAGS = 8,
+    ATS_OFFSET = 0,
+    AATS_OFFSET = PROPS * (LAGS + 1),
+    ATSC_OFFSET = AATS_OFFSET + PROPS * LAGS,
+    MATS_OFFSET = ATSC_OFFSET + PROPS * LAGS,
+    GATS_OFFSET = MATS_OFFSET + PROPS * LAGS,
+    NUM_AUTOCORR_DESCRIPTORS = GATS_OFFSET + PROPS * LAGS
 };
-
-/* Van der Waals volumes (Å³) - Bondi radii converted to volume */
-static const double VDW_VOLUME[] = {
-    [ELEM_H]  = 7.24,
-    [ELEM_C]  = 20.58,
-    [ELEM_N]  = 15.60,
-    [ELEM_O]  = 14.71,
-    [ELEM_F]  = 13.31,
-    [ELEM_P]  = 24.43,
-    [ELEM_S]  = 24.43,
-    [ELEM_Cl] = 22.45,
-    [ELEM_Br] = 26.52,
-    [ELEM_I]  = 32.52,
-    [ELEM_Si] = 38.79,
-    [ELEM_B]  = 29.64,
-    [ELEM_Se] = 28.73,
-    [ELEM_As] = 26.52,
-};
-
-/* Sanderson electronegativity */
-static const double ELECTRONEGATIVITY[] = {
-    [ELEM_H]  = 2.59,
-    [ELEM_C]  = 2.75,
-    [ELEM_N]  = 3.19,
-    [ELEM_O]  = 3.65,
-    [ELEM_F]  = 4.00,
-    [ELEM_P]  = 2.52,
-    [ELEM_S]  = 2.96,
-    [ELEM_Cl] = 3.48,
-    [ELEM_Br] = 3.22,
-    [ELEM_I]  = 2.78,
-    [ELEM_Si] = 2.14,
-    [ELEM_B]  = 2.28,
-    [ELEM_Se] = 2.76,
-    [ELEM_As] = 2.26,
-};
-
-/* Atomic polarizability (Å³) */
-static const double POLARIZABILITY[] = {
-    [ELEM_H]  = 0.387,
-    [ELEM_C]  = 1.76,
-    [ELEM_N]  = 1.10,
-    [ELEM_O]  = 0.802,
-    [ELEM_F]  = 0.557,
-    [ELEM_P]  = 3.63,
-    [ELEM_S]  = 2.90,
-    [ELEM_Cl] = 2.18,
-    [ELEM_Br] = 3.05,
-    [ELEM_I]  = 4.7,
-    [ELEM_Si] = 5.38,
-    [ELEM_B]  = 3.03,
-    [ELEM_Se] = 3.77,
-    [ELEM_As] = 4.31,
-};
-
-/* First ionization potential (eV) */
-static const double IONIZATION_POTENTIAL[] = {
-    [ELEM_H]  = 13.598,
-    [ELEM_C]  = 11.260,
-    [ELEM_N]  = 14.534,
-    [ELEM_O]  = 13.618,
-    [ELEM_F]  = 17.422,
-    [ELEM_P]  = 10.486,
-    [ELEM_S]  = 10.360,
-    [ELEM_Cl] = 12.967,
-    [ELEM_Br] = 11.814,
-    [ELEM_I]  = 10.451,
-    [ELEM_Si] = 8.151,
-    [ELEM_B]  = 8.298,
-    [ELEM_Se] = 9.752,
-    [ELEM_As] = 9.815,
-};
-
-/* ============================================================================
- * Helper Functions
- * ============================================================================ */
-
-static inline double get_atomic_mass(element_t elem) {
-    if (elem <= 0 || elem >= (int)(sizeof(ATOMIC_MASS)/sizeof(ATOMIC_MASS[0])))
-        return 12.011;
-    double m = ATOMIC_MASS[elem];
-    return (m > 0.0) ? m : 12.011;
-}
-
-static inline double get_vdw_volume(element_t elem) {
-    if (elem <= 0 || elem >= (int)(sizeof(VDW_VOLUME)/sizeof(VDW_VOLUME[0])))
-        return 20.58;
-    double v = VDW_VOLUME[elem];
-    return (v > 0.0) ? v : 20.58;
-}
-
-static inline double get_electronegativity(element_t elem) {
-    if (elem <= 0 || elem >= (int)(sizeof(ELECTRONEGATIVITY)/sizeof(ELECTRONEGATIVITY[0])))
-        return 2.75;
-    double e = ELECTRONEGATIVITY[elem];
-    return (e > 0.0) ? e : 2.75;
-}
-
-static inline double get_polarizability(element_t elem) {
-    if (elem <= 0 || elem >= (int)(sizeof(POLARIZABILITY)/sizeof(POLARIZABILITY[0])))
-        return 1.76;
-    double p = POLARIZABILITY[elem];
-    return (p > 0.0) ? p : 1.76;
-}
-
-static inline double get_ionization_potential(element_t elem) {
-    if (elem <= 0 || elem >= (int)(sizeof(IONIZATION_POTENTIAL)/sizeof(IONIZATION_POTENTIAL[0])))
-        return 11.26;
-    double ip = IONIZATION_POTENTIAL[elem];
-    return (ip > 0.0) ? ip : 11.26;
-}
-
-/* ============================================================================
- * Distance Matrix Computation (BFS-based, O(n²) for sparse molecular graphs)
- * ============================================================================ */
-
-/**
- * Compute topological distance matrix using BFS from each atom.
- * Only considers heavy atoms (non-H).
- *
- * @param mol Molecule
- * @param dist Output distance matrix (n_heavy × n_heavy), -1 for disconnected
- * @param heavy_idx Output mapping from heavy atom index to original atom index
- * @param n_heavy Output number of heavy atoms
- * @param max_atoms Maximum atoms to process
- */
-static void compute_distance_matrix(const molecule_t* mol,
-                                    int* dist,
-                                    int* heavy_idx,
-                                    int* n_heavy,
-                                    int max_atoms) {
-    /* First pass: identify heavy atoms */
-    int nh = 0;
-    for (int i = 0; i < mol->num_atoms && nh < max_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) {
-            heavy_idx[nh++] = i;
-        }
-    }
-    *n_heavy = nh;
-
-    if (nh == 0) return;
-
-    /* Create reverse mapping: original index -> heavy index */
-    int* reverse_map = (int*)alloca(mol->num_atoms * sizeof(int));
-    memset(reverse_map, -1, mol->num_atoms * sizeof(int));
-    for (int i = 0; i < nh; i++) {
-        reverse_map[heavy_idx[i]] = i;
-    }
-
-    /* Initialize distance matrix to -1 (disconnected) */
-    for (int i = 0; i < nh * nh; i++) {
-        dist[i] = -1;
-    }
-
-    /* BFS queue (stack allocated for small molecules) */
-    int* queue = (int*)alloca(nh * sizeof(int));
-
-    /* BFS from each heavy atom */
-    for (int src = 0; src < nh; src++) {
-        int src_orig = heavy_idx[src];
-        dist[src * nh + src] = 0;  /* Distance to self is 0 */
-
-        int head = 0, tail = 0;
-        queue[tail++] = src_orig;
-
-        /* Visited array for this BFS */
-        bool* visited = (bool*)alloca(mol->num_atoms * sizeof(bool));
-        memset(visited, 0, mol->num_atoms * sizeof(bool));
-        visited[src_orig] = true;
-
-        while (head < tail) {
-            int curr = queue[head++];
-            int curr_heavy = reverse_map[curr];
-            int curr_dist = (curr_heavy >= 0) ? dist[src * nh + curr_heavy] : -1;
-
-            const atom_t* atom = &mol->atoms[curr];
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                int neighbor = atom->neighbors[j];
-                if (visited[neighbor]) continue;
-                visited[neighbor] = true;
-
-                int neighbor_heavy = reverse_map[neighbor];
-
-                if (mol->atoms[neighbor].element == ELEM_H) {
-                    /* Skip H but continue BFS through it (for bridging) */
-                    /* Actually, in molecular graphs H is terminal, so skip */
-                    continue;
-                }
-
-                /* Set distance for heavy neighbor */
-                if (neighbor_heavy >= 0 && curr_heavy >= 0) {
-                    dist[src * nh + neighbor_heavy] = curr_dist + 1;
-                }
-                queue[tail++] = neighbor;
-            }
-        }
-    }
-}
-
-/* ============================================================================
- * Gasteiger Partial Charges (simplified PEOE)
- * ============================================================================ */
-
-/* Gasteiger parameters: a, b, c for EN = a + b*q + c*q² */
-typedef struct {
-    double a, b, c;
-} gasteiger_params_t;
-
-static const gasteiger_params_t GASTEIGER_PARAMS[] = {
-    [ELEM_H]  = {7.17, 6.24, -0.56},
-    [ELEM_C]  = {7.98, 9.18, 1.88},
-    [ELEM_N]  = {11.54, 10.82, 1.36},
-    [ELEM_O]  = {14.18, 12.92, 1.39},
-    [ELEM_F]  = {14.66, 13.85, 2.31},
-    [ELEM_P]  = {8.90, 8.24, 1.62},
-    [ELEM_S]  = {10.14, 9.13, 1.38},
-    [ELEM_Cl] = {11.00, 9.69, 1.35},
-    [ELEM_Br] = {10.08, 8.47, 1.16},
-    [ELEM_I]  = {9.90, 7.96, 0.96},
-};
-
-static void compute_gasteiger_charges(const molecule_t* mol, double* charges) {
-    const int n = mol->num_atoms;
-    const int max_iter = 6;
-
-    /* Initialize charges to formal charge */
-    for (int i = 0; i < n; i++) {
-        charges[i] = mol->atoms[i].charge;
-    }
-
-    /* Iterative charge equilibration */
-    double* delta = (double*)alloca(n * sizeof(double));
-
-    for (int iter = 0; iter < max_iter; iter++) {
-        memset(delta, 0, n * sizeof(double));
-
-        /* Damping factor decreases with iteration */
-        double damping = pow(0.5, iter + 1);
-
-        /* For each bond, transfer charge based on EN difference */
-        for (int b = 0; b < mol->num_bonds; b++) {
-            const bond_t* bond = &mol->bonds[b];
-            int i = bond->atom1;
-            int j = bond->atom2;
-
-            element_t ei = mol->atoms[i].element;
-            element_t ej = mol->atoms[j].element;
-
-            /* Get Gasteiger params */
-            gasteiger_params_t pi = {7.98, 9.18, 1.88};  /* Default to C */
-            gasteiger_params_t pj = {7.98, 9.18, 1.88};
-
-            if (ei > 0 && ei < (int)(sizeof(GASTEIGER_PARAMS)/sizeof(GASTEIGER_PARAMS[0]))) {
-                if (GASTEIGER_PARAMS[ei].a > 0) pi = GASTEIGER_PARAMS[ei];
-            }
-            if (ej > 0 && ej < (int)(sizeof(GASTEIGER_PARAMS)/sizeof(GASTEIGER_PARAMS[0]))) {
-                if (GASTEIGER_PARAMS[ej].a > 0) pj = GASTEIGER_PARAMS[ej];
-            }
-
-            /* Compute EN at current charge (clamped for stability) */
-            double qi = fmax(-1.0, fmin(1.0, charges[i]));
-            double qj = fmax(-1.0, fmin(1.0, charges[j]));
-            double eni = pi.a + pi.b * qi + pi.c * qi * qi;
-            double enj = pj.a + pj.b * qj + pj.c * qj * qj;
-
-            /* Charge transfer proportional to EN difference */
-            double dq = (enj - eni) / (pi.b + pj.b) * damping;
-
-            /* Clamp delta to prevent instability */
-            dq = fmax(-0.1, fmin(0.1, dq));
-
-            delta[i] += dq;
-            delta[j] -= dq;
-        }
-
-        /* Apply deltas with clamping */
-        for (int i = 0; i < n; i++) {
-            charges[i] += delta[i];
-            /* Clamp to reasonable range */
-            charges[i] = fmax(-2.0, fmin(2.0, charges[i]));
-        }
-    }
-}
-
-/* ============================================================================
- * Autocorrelation Computation
- * ============================================================================ */
-
-/**
- * Compute Broto-Moreau autocorrelation for a given property at distance d.
- * ATS_d(p) = Σ p_i * p_j for all pairs (i,j) where d(i,j) = d
- */
-static double compute_ats(const double* props, const int* dist, int n, int d) {
-    double sum = 0.0;
-
-    if (d == 0) {
-        /* Lag 0: sum of squared properties */
-        for (int i = 0; i < n; i++) {
-            sum += props[i] * props[i];
-        }
-    } else {
-        /* Lag > 0: sum over pairs at distance d */
-        for (int i = 0; i < n; i++) {
-            for (int j = i + 1; j < n; j++) {
-                if (dist[i * n + j] == d) {
-                    sum += props[i] * props[j];
-                }
-            }
-        }
-        sum *= 2.0;  /* Count both (i,j) and (j,i) */
-    }
-
-    return sum;
-}
-
-/**
- * Count pairs at distance d
- */
-static int count_pairs_at_distance(const int* dist, int n, int d) {
-    int count = 0;
-    for (int i = 0; i < n; i++) {
-        for (int j = i + 1; j < n; j++) {
-            if (dist[i * n + j] == d) count++;
-        }
-    }
-    return count;
-}
-
-/**
- * Compute mean of properties
- */
-static double compute_mean(const double* props, int n) {
-    if (n == 0) return 0.0;
-    double sum = 0.0;
-    for (int i = 0; i < n; i++) sum += props[i];
-    return sum / n;
-}
-
-/**
- * Compute variance of properties
- */
-static double compute_variance(const double* props, int n, double mean) {
-    if (n <= 1) return 0.0;
-    double sum = 0.0;
-    for (int i = 0; i < n; i++) {
-        double d = props[i] - mean;
-        sum += d * d;
-    }
-    return sum / n;
-}
-
-/**
- * AATS: Average ATS - normalized by number of pairs
- * AATS_d = ATS_d / n_pairs_d
- */
-static double compute_aats(const double* props, const int* dist, int n, int d) {
-    if (d == 0) return 0.0;  /* AATS not defined for lag 0 */
-
-    int n_pairs = count_pairs_at_distance(dist, n, d);
-    if (n_pairs == 0) return 0.0;
-
-    double ats = compute_ats(props, dist, n, d) / 2.0;  /* Undo the *2 */
-    return ats / n_pairs;
-}
-
-/**
- * ATSC: Centered ATS - uses centered properties
- * ATSC_d = Σ (p_i - mean) * (p_j - mean) for d(i,j) = d
- */
-static double compute_atsc(const double* props, const int* dist, int n, int d, double mean) {
-    if (d == 0) return 0.0;  /* ATSC not defined for lag 0 */
-
-    double sum = 0.0;
-    for (int i = 0; i < n; i++) {
-        for (int j = i + 1; j < n; j++) {
-            if (dist[i * n + j] == d) {
-                sum += (props[i] - mean) * (props[j] - mean);
-            }
-        }
-    }
-    return sum * 2.0;
-}
-
-/**
- * MATS: Moran autocorrelation coefficient
- * MATS_d = [n * Σ(p_i - mean)(p_j - mean)] / [Σ(p_i - mean)^2 * n_pairs_d]
- */
-static double compute_mats(const double* props, const int* dist, int n, int d, double mean, double var) {
-    if (d == 0 || var < 1e-10) return 0.0;
-
-    int n_pairs = count_pairs_at_distance(dist, n, d);
-    if (n_pairs == 0) return 0.0;
-
-    double sum = 0.0;
-    for (int i = 0; i < n; i++) {
-        for (int j = i + 1; j < n; j++) {
-            if (dist[i * n + j] == d) {
-                sum += (props[i] - mean) * (props[j] - mean);
-            }
-        }
-    }
-
-    /* Moran's I formula */
-    return (n * sum) / (var * n * n_pairs);
-}
-
-/**
- * GATS: Geary autocorrelation coefficient
- * GATS_d = [(n-1) * Σ(p_i - p_j)^2] / [2 * n_pairs_d * Σ(p_i - mean)^2]
- */
-static double compute_gats(const double* props, const int* dist, int n, int d, double var) {
-    if (d == 0 || n <= 1 || var < 1e-10) return 0.0;
-
-    int n_pairs = count_pairs_at_distance(dist, n, d);
-    if (n_pairs == 0) return 0.0;
-
-    double sum_sq_diff = 0.0;
-    for (int i = 0; i < n; i++) {
-        for (int j = i + 1; j < n; j++) {
-            if (dist[i * n + j] == d) {
-                double diff = props[i] - props[j];
-                sum_sq_diff += diff * diff;
-            }
-        }
-    }
-
-    /* Geary's C formula */
-    return ((n - 1) * sum_sq_diff) / (2.0 * n_pairs * var * n);
-}
-
-/* ============================================================================
- * Batch Computation (thread-safe)
- * ============================================================================ */
 
 int descriptors_compute_autocorr_all(const molecule_t* mol, descriptor_value_t* values) {
     if (!mol || !values) return -1;
+    memset(values, 0, NUM_AUTOCORR_DESCRIPTORS * sizeof(*values));
+    fast_graph_t* g = fast_graph_get(mol);
+    if (!g) return -1;
+    const int n = g->n;
+    if (!n) return NUM_AUTOCORR_DESCRIPTORS;
+    const double* charge = gasteiger_charges(mol);
+    if (!charge) return -1;
+    if (!fast_graph_ensure_bfs(g)) return -1;
 
-    /* Initialize all to 0 */
-    for (int i = 0; i < NUM_AUTOCORR_DESCRIPTORS; i++) {
-        values[i].d = 0.0;
+    double stack_x[128 * PROPS];
+    double stack_xc[128 * PROPS];
+    double* x  = (n <= 128) ? stack_x  : malloc((size_t)n * PROPS * sizeof(double));
+    double* xc = (n <= 128) ? stack_xc : malloc((size_t)n * PROPS * sizeof(double));
+    if (!x || !xc) {
+        if (x  && x  != stack_x)  free(x);
+        if (xc && xc != stack_xc) free(xc);
+        return -1;
     }
 
-    /* Count heavy atoms */
-    int n_heavy = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) n_heavy++;
-    }
+    double mu[PROPS] = {0}, ss[PROPS] = {0};
+    double ats[LAGS][PROPS] = {{0}}, atsc[LAGS][PROPS] = {{0}}, diff[LAGS][PROPS] = {{0}};
+    double ats0[PROPS] = {0};
+    int count[LAGS] = {0};
 
-    if (n_heavy == 0) return NUM_AUTOCORR_DESCRIPTORS;
-
-    /* Use stack allocation for small molecules, heap for large */
-    int* dist_matrix;
-    int* heavy_idx;
-    double* props_mass;
-    double* props_vol;
-    double* props_en;
-    double* props_pol;
-    double* props_ip;
-    double* props_charge;
-    double* gasteiger;
-
-    bool heap_alloc = (n_heavy > MAX_ATOMS_STACK);
-
-    if (heap_alloc) {
-        dist_matrix = (int*)malloc(n_heavy * n_heavy * sizeof(int));
-        heavy_idx = (int*)malloc(n_heavy * sizeof(int));
-        props_mass = (double*)malloc(n_heavy * sizeof(double));
-        props_vol = (double*)malloc(n_heavy * sizeof(double));
-        props_en = (double*)malloc(n_heavy * sizeof(double));
-        props_pol = (double*)malloc(n_heavy * sizeof(double));
-        props_ip = (double*)malloc(n_heavy * sizeof(double));
-        props_charge = (double*)malloc(n_heavy * sizeof(double));
-        gasteiger = (double*)malloc(mol->num_atoms * sizeof(double));
-
-        if (!dist_matrix || !heavy_idx || !props_mass || !props_vol ||
-            !props_en || !props_pol || !props_ip || !props_charge || !gasteiger) {
-            free(dist_matrix); free(heavy_idx); free(props_mass); free(props_vol);
-            free(props_en); free(props_pol); free(props_ip); free(props_charge);
-            free(gasteiger);
-            return -1;
+    for (int i = 0; i < n; i++) {
+        int ai = g->h2a[i];
+        const atom_t* a = &mol->atoms[ai];
+        const elem_props_t* e = get_elem_props(a->element);
+        double* xi = x + (size_t)i * PROPS;
+        xi[0] = atom_mass(a, false);
+        xi[1] = e->vdw;
+        xi[2] = e->sanderson;
+        xi[3] = e->polz;
+        xi[4] = e->ie;
+        xi[5] = charge[ai];
+        for (int p = 0; p < PROPS; p++) {
+            mu[p] += xi[p];
+            ats0[p] += xi[p] * xi[p];
         }
-    } else {
-        dist_matrix = (int*)alloca(n_heavy * n_heavy * sizeof(int));
-        heavy_idx = (int*)alloca(n_heavy * sizeof(int));
-        props_mass = (double*)alloca(n_heavy * sizeof(double));
-        props_vol = (double*)alloca(n_heavy * sizeof(double));
-        props_en = (double*)alloca(n_heavy * sizeof(double));
-        props_pol = (double*)alloca(n_heavy * sizeof(double));
-        props_ip = (double*)alloca(n_heavy * sizeof(double));
-        props_charge = (double*)alloca(n_heavy * sizeof(double));
-        gasteiger = (double*)alloca(mol->num_atoms * sizeof(double));
+    }
+    for (int p = 0; p < PROPS; p++) {
+        mu[p] /= n;
+        values[p * (LAGS + 1)].d = ats0[p];
     }
 
-    /* Compute distance matrix */
-    int actual_heavy;
-    compute_distance_matrix(mol, dist_matrix, heavy_idx, &actual_heavy, n_heavy);
-
-    if (actual_heavy == 0) {
-        if (heap_alloc) {
-            free(dist_matrix); free(heavy_idx); free(props_mass); free(props_vol);
-            free(props_en); free(props_pol); free(props_ip); free(props_charge);
-            free(gasteiger);
-        }
-        return NUM_AUTOCORR_DESCRIPTORS;
-    }
-
-    /* Compute Gasteiger charges */
-    compute_gasteiger_charges(mol, gasteiger);
-
-    /* Extract properties for heavy atoms */
-    for (int i = 0; i < actual_heavy; i++) {
-        int orig_idx = heavy_idx[i];
-        element_t elem = mol->atoms[orig_idx].element;
-
-        props_mass[i] = get_atomic_mass(elem);
-        props_vol[i] = get_vdw_volume(elem);
-        props_en[i] = get_electronegativity(elem);
-        props_pol[i] = get_polarizability(elem);
-        props_ip[i] = get_ionization_potential(elem);
-        props_charge[i] = gasteiger[orig_idx];
-    }
-
-    /* Compute means and variances for centered/normalized autocorrelations */
-    double mean_mass = compute_mean(props_mass, actual_heavy);
-    double mean_vol = compute_mean(props_vol, actual_heavy);
-    double mean_en = compute_mean(props_en, actual_heavy);
-    double mean_pol = compute_mean(props_pol, actual_heavy);
-    double mean_ip = compute_mean(props_ip, actual_heavy);
-    double mean_charge = compute_mean(props_charge, actual_heavy);
-
-    double var_mass = compute_variance(props_mass, actual_heavy, mean_mass);
-    double var_vol = compute_variance(props_vol, actual_heavy, mean_vol);
-    double var_en = compute_variance(props_en, actual_heavy, mean_en);
-    double var_pol = compute_variance(props_pol, actual_heavy, mean_pol);
-    double var_ip = compute_variance(props_ip, actual_heavy, mean_ip);
-    double var_charge = compute_variance(props_charge, actual_heavy, mean_charge);
-
-    /* Store property arrays and stats for iteration */
-    const double* props[6] = {props_mass, props_vol, props_en, props_pol, props_ip, props_charge};
-    double means[6] = {mean_mass, mean_vol, mean_en, mean_pol, mean_ip, mean_charge};
-    double vars[6] = {var_mass, var_vol, var_en, var_pol, var_ip, var_charge};
-
-    int idx = 0;
-
-    /* ATS: Broto-Moreau autocorrelations (6 properties × 9 lags) = 54 */
-    for (int p = 0; p < NUM_PROPERTIES; p++) {
-        for (int d = 0; d <= MAX_LAG; d++) {
-            values[idx++].d = compute_ats(props[p], dist_matrix, actual_heavy, d);
+    for (int i = 0; i < n; i++) {
+        const double* xi = x + (size_t)i * PROPS;
+        double* xci = xc + (size_t)i * PROPS;
+        for (int p = 0; p < PROPS; p++) {
+            double dev = xi[p] - mu[p];
+            xci[p] = dev;
+            ss[p] += dev * dev;
         }
     }
 
-    /* AATS: Average ATS (6 properties × 8 lags, no lag 0) = 48 */
-    for (int p = 0; p < NUM_PROPERTIES; p++) {
-        for (int d = 1; d <= MAX_LAG; d++) {
-            values[idx++].d = compute_aats(props[p], dist_matrix, actual_heavy, d);
+    /* Sweep upper triangle of cached BFS distance matrix with 6-property NEON FMA */
+    const int16_t* dist = g->dist;
+    for (int i = 0; i < n; i++) {
+        const int16_t* drow = dist + (size_t)i * (size_t)n;
+        const double* xi  = x  + (size_t)i * PROPS;
+        const double* xci = xc + (size_t)i * PROPS;
+#if AC_HAVE_NEON
+        float64x2_t xi0 = vld1q_f64(xi);
+        float64x2_t xi1 = vld1q_f64(xi + 2);
+        float64x2_t xi2 = vld1q_f64(xi + 4);
+        float64x2_t ci0 = vld1q_f64(xci);
+        float64x2_t ci1 = vld1q_f64(xci + 2);
+        float64x2_t ci2 = vld1q_f64(xci + 4);
+#endif
+        for (int j = i + 1; j < n; j++) {
+            int lag = (int)drow[j];
+            if ((unsigned)(lag - 1) >= (unsigned)LAGS) continue;
+            int idx = lag - 1;
+            count[idx]++;
+            const double* xj  = x  + (size_t)j * PROPS;
+            const double* xcj = xc + (size_t)j * PROPS;
+#if AC_HAVE_NEON
+            float64x2_t xj0 = vld1q_f64(xj);
+            float64x2_t xj1 = vld1q_f64(xj + 2);
+            float64x2_t xj2 = vld1q_f64(xj + 4);
+            float64x2_t cj0 = vld1q_f64(xcj);
+            float64x2_t cj1 = vld1q_f64(xcj + 2);
+            float64x2_t cj2 = vld1q_f64(xcj + 4);
+            float64x2_t df0 = vsubq_f64(xi0, xj0);
+            float64x2_t df1 = vsubq_f64(xi1, xj1);
+            float64x2_t df2 = vsubq_f64(xi2, xj2);
+            double* ap = ats[idx];
+            double* cp = atsc[idx];
+            double* dp = diff[idx];
+            vst1q_f64(ap,     vfmaq_f64(vld1q_f64(ap),     xi0, xj0));
+            vst1q_f64(ap + 2, vfmaq_f64(vld1q_f64(ap + 2), xi1, xj1));
+            vst1q_f64(ap + 4, vfmaq_f64(vld1q_f64(ap + 4), xi2, xj2));
+            vst1q_f64(cp,     vfmaq_f64(vld1q_f64(cp),     ci0, cj0));
+            vst1q_f64(cp + 2, vfmaq_f64(vld1q_f64(cp + 2), ci1, cj1));
+            vst1q_f64(cp + 4, vfmaq_f64(vld1q_f64(cp + 4), ci2, cj2));
+            vst1q_f64(dp,     vfmaq_f64(vld1q_f64(dp),     df0, df0));
+            vst1q_f64(dp + 2, vfmaq_f64(vld1q_f64(dp + 2), df1, df1));
+            vst1q_f64(dp + 4, vfmaq_f64(vld1q_f64(dp + 4), df2, df2));
+#else
+            for (int p = 0; p < PROPS; p++) {
+                double a = xi[p], b = xj[p];
+                ats[idx][p]  += a * b;
+                atsc[idx][p] += xci[p] * xcj[p];
+                double d = a - b;
+                diff[idx][p] += d * d;
+            }
+#endif
         }
     }
 
-    /* ATSC: Centered autocorrelations (6 properties × 8 lags, no lag 0) = 48 */
-    for (int p = 0; p < NUM_PROPERTIES; p++) {
-        for (int d = 1; d <= MAX_LAG; d++) {
-            values[idx++].d = compute_atsc(props[p], dist_matrix, actual_heavy, d, means[p]);
+    if (x  != stack_x)  free(x);
+    if (xc != stack_xc) free(xc);
+
+    for (int p = 0; p < PROPS; p++) {
+        for (int lag = 1; lag <= LAGS; lag++) {
+            int idx = lag - 1;
+            int pos = p * LAGS + idx;
+            int pairs = count[idx];
+            values[p * (LAGS + 1) + lag].d = ats[idx][p];
+            values[ATSC_OFFSET + pos].d = atsc[idx][p];
+            if (!pairs) continue;
+            values[AATS_OFFSET + pos].d = ats[idx][p] / pairs;
+            if (ss[p] <= 1e-24 * n) continue;
+            values[MATS_OFFSET + pos].d = n * atsc[idx][p] / (pairs * ss[p]);
+            values[GATS_OFFSET + pos].d = (n - 1) * diff[idx][p] / (2 * pairs * ss[p]);
         }
     }
-
-    /* MATS: Moran autocorrelation (6 properties × 8 lags, no lag 0) = 48 */
-    for (int p = 0; p < NUM_PROPERTIES; p++) {
-        for (int d = 1; d <= MAX_LAG; d++) {
-            values[idx++].d = compute_mats(props[p], dist_matrix, actual_heavy, d, means[p], vars[p]);
-        }
-    }
-
-    /* GATS: Geary autocorrelation (6 properties × 8 lags, no lag 0) = 48 */
-    for (int p = 0; p < NUM_PROPERTIES; p++) {
-        for (int d = 1; d <= MAX_LAG; d++) {
-            values[idx++].d = compute_gats(props[p], dist_matrix, actual_heavy, d, vars[p]);
-        }
-    }
-
-    if (heap_alloc) {
-        free(dist_matrix); free(heavy_idx); free(props_mass); free(props_vol);
-        free(props_en); free(props_pol); free(props_ip); free(props_charge);
-        free(gasteiger);
-    }
-
     return NUM_AUTOCORR_DESCRIPTORS;
 }
 
-/* ============================================================================
- * Individual Descriptor Functions with Thread-Local Caching
- * ============================================================================ */
-
-/* Offset for each autocorrelation type in the batch output */
-#define ATS_OFFSET  0
-#define AATS_OFFSET NUM_ATS_DESCRIPTORS
-#define ATSC_OFFSET (AATS_OFFSET + NUM_AATS_DESCRIPTORS)
-#define MATS_OFFSET (ATSC_OFFSET + NUM_ATSC_DESCRIPTORS)
-#define GATS_OFFSET (MATS_OFFSET + NUM_MATS_DESCRIPTORS)
-
-/* Thread-local cache to avoid recomputing for same molecule */
-static _Thread_local const molecule_t* cached_mol = NULL;
-static _Thread_local descriptor_value_t cached_values[NUM_AUTOCORR_DESCRIPTORS];
-
-static inline void ensure_autocorr_computed(const molecule_t* mol) {
-    if (cached_mol != mol) {
-        descriptors_compute_autocorr_all(mol, cached_values);
-        cached_mol = mol;
-    }
-}
+DEFINE_DESCRIPTOR_CACHE(descriptors_compute_autocorr_all, NUM_AUTOCORR_DESCRIPTORS)
 
 /* Macro for generating individual ATS descriptor functions (has lag 0) */
 #define DEFINE_ATS_FUNC(name, prop_idx, lag) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_autocorr_computed(mol); \
-    value->d = cached_values[ATS_OFFSET + (prop_idx) * 9 + (lag)].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, ATS_OFFSET + (prop_idx) * 9 + (lag), value); \
 }
 
 /* Macro for generating AATS descriptor functions (lags 1-8 only) */
 #define DEFINE_AATS_FUNC(name, prop_idx, lag) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_autocorr_computed(mol); \
-    value->d = cached_values[AATS_OFFSET + (prop_idx) * 8 + ((lag) - 1)].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, AATS_OFFSET + (prop_idx) * 8 + ((lag) - 1), value); \
 }
 
 /* Macro for generating ATSC descriptor functions (lags 1-8 only) */
 #define DEFINE_ATSC_FUNC(name, prop_idx, lag) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_autocorr_computed(mol); \
-    value->d = cached_values[ATSC_OFFSET + (prop_idx) * 8 + ((lag) - 1)].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, ATSC_OFFSET + (prop_idx) * 8 + ((lag) - 1), value); \
 }
 
 /* Macro for generating MATS descriptor functions (lags 1-8 only) */
 #define DEFINE_MATS_FUNC(name, prop_idx, lag) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_autocorr_computed(mol); \
-    value->d = cached_values[MATS_OFFSET + (prop_idx) * 8 + ((lag) - 1)].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, MATS_OFFSET + (prop_idx) * 8 + ((lag) - 1), value); \
 }
 
 /* Macro for generating GATS descriptor functions (lags 1-8 only) */
 #define DEFINE_GATS_FUNC(name, prop_idx, lag) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_autocorr_computed(mol); \
-    value->d = cached_values[GATS_OFFSET + (prop_idx) * 8 + ((lag) - 1)].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, GATS_OFFSET + (prop_idx) * 8 + ((lag) - 1), value); \
 }
 
 /* ATSm: Mass-weighted (property index 0) */

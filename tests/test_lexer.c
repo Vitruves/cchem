@@ -118,6 +118,24 @@ TEST(stereo_bonds) {
 
     ASSERT_EQ(lexer_next_token(&lexer, &token), CCHEM_OK);
     ASSERT_EQ(token.type, TOKEN_BOND_DOWN);
+    ASSERT_EQ(token.length, 1);
+
+    /* Escaped backslash ("\\") is lexed as a single down-bond token. */
+    ASSERT_EQ(lexer_init(&lexer, "\\\\"), CCHEM_OK);
+    ASSERT_EQ(lexer_next_token(&lexer, &token), CCHEM_OK);
+    ASSERT_EQ(token.type, TOKEN_BOND_DOWN);
+    ASSERT_EQ(token.length, 2);
+    ASSERT_EQ(lexer_next_token(&lexer, &token), CCHEM_OK);
+    ASSERT_EQ(token.type, TOKEN_EOF);
+
+    /* Three backslashes remain two tokens so the parser rejects them. */
+    ASSERT_EQ(lexer_init(&lexer, "\\\\\\"), CCHEM_OK);
+    ASSERT_EQ(lexer_next_token(&lexer, &token), CCHEM_OK);
+    ASSERT_EQ(token.type, TOKEN_BOND_DOWN);
+    ASSERT_EQ(token.length, 2);
+    ASSERT_EQ(lexer_next_token(&lexer, &token), CCHEM_OK);
+    ASSERT_EQ(token.type, TOKEN_BOND_DOWN);
+    ASSERT_EQ(token.length, 1);
     tests_passed++;
 }
 

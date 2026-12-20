@@ -52,35 +52,15 @@ void bond_reset(bond_t* bond) {
 double bond_get_order(const bond_t* bond) {
     if (!bond) return 0.0;
 
-    switch (bond->type) {
-        case BOND_NONE:         return 0.0;
-        case BOND_SINGLE:       return 1.0;
-        case BOND_DOUBLE:       return 2.0;
-        case BOND_TRIPLE:       return 3.0;
-        case BOND_AROMATIC:     return 1.5;
-        case BOND_UP:           return 1.0;
-        case BOND_DOWN:         return 1.0;
-        case BOND_RING_SINGLE:  return 1.0;
-        case BOND_RING_AROMATIC: return 1.5;
-        default:                return 1.0;
-    }
+    bond_type_t type = bond_base_type(bond->type);
+    return type == BOND_AROMATIC ? 1.5 : (double)type;
 }
 
 int bond_get_int_order(const bond_t* bond) {
+    /* Aromatic pi contributions are handled per atom. */
     if (!bond) return 0;
-
-    switch (bond->type) {
-        case BOND_NONE:         return 0;
-        case BOND_SINGLE:       return 1;
-        case BOND_DOUBLE:       return 2;
-        case BOND_TRIPLE:       return 3;
-        case BOND_AROMATIC:     return 1;  /* Treat as single for valence */
-        case BOND_UP:           return 1;
-        case BOND_DOWN:         return 1;
-        case BOND_RING_SINGLE:  return 1;
-        case BOND_RING_AROMATIC: return 1;
-        default:                return 1;
-    }
+    bond_type_t type = bond_base_type(bond->type);
+    return type == BOND_AROMATIC ? 1 : (int)type;
 }
 
 int bond_get_other_atom(const bond_t* bond, int atom_idx) {
@@ -116,7 +96,6 @@ bond_type_t bond_from_smiles_char(char c) {
         case '-':  return BOND_SINGLE;
         case '=':  return BOND_DOUBLE;
         case '#':  return BOND_TRIPLE;
-        case '$':  return BOND_TRIPLE;  /* Quadruple bond, treat as triple */
         case ':':  return BOND_AROMATIC;
         case '/':  return BOND_UP;
         case '\\': return BOND_DOWN;

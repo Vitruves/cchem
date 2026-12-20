@@ -1,0 +1,11 @@
+# Public benchmarks and offline protocol tests. Training the optional
+# embedded models additionally needs PyTorch, as described in README.md.
+numpy>=1.23
+scipy>=1.9
+scikit-learn>=1.3
+rdkit>=2024.9.1
+networkx>=3.3
+pytest>=7
+mordredcommunity==2.0.7
+xxhash>=3.0
+pyarrow>=12

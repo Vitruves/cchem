@@ -299,6 +299,66 @@ TEST(performance) {
     tests_passed++;
 }
 
+TEST(scaffold_keys) {
+    char key[128], key2[128], error[128];
+    ASSERT_TRUE(smiles_get_murcko_scaffold("CCO", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(!key[0]);
+    ASSERT_TRUE(smiles_get_murcko_scaffold("Cc1ccccc1", key, 4, error, sizeof(error)) ==
+                CCHEM_ERROR_INVALID_INPUT);
+    ASSERT_TRUE(!key[0]);
+    ASSERT_TRUE(smiles_get_murcko_scaffold("Cc1ccccc1", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(strcmp(key, "c1ccccc1") == 0);
+    ASSERT_TRUE(smiles_get_murcko_scaffold("Cn1cnc2c1c(=O)n(c(=O)n2C)C", key, sizeof(key),
+                                           error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_are_equivalent(key, "O=c1[nH]c(=O)c2[nH]cnc2[nH]1"));
+
+    /* Exact Murcko scaffold H-count preservation across charged, metalloid, radical, metal, isotope cases */
+    ASSERT_TRUE(smiles_get_murcko_scaffold("c1cc[n+]([O-])cc1", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_are_equivalent(key, "c1cc[nH+]cc1"));
+    ASSERT_TRUE(smiles_get_murcko_scaffold("C[n+]1ccccc1.[Cl-]", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_are_equivalent(key, "c1cc[nH+]cc1"));
+    ASSERT_TRUE(smiles_get_murcko_scaffold("C[N+]1(C)CCCCC1.[I-]", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_are_equivalent(key, "C1CC[NH2+]CC1"));
+    ASSERT_TRUE(smiles_get_murcko_scaffold("[O-][S+](CC1CCCCC1)c1ccccc1", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_are_equivalent(key, "c1ccc([SH+]CC2CCCCC2)cc1"));
+    ASSERT_TRUE(smiles_get_murcko_scaffold("C[Si]1(C)O[Si](C)(C)O[Si](C)(C)O1", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_are_equivalent(key, "O1[SiH2]O[SiH2]O[SiH2]1"));
+    ASSERT_TRUE(smiles_get_murcko_scaffold("c1ccccc1[B-](F)(F)c2ccccc2", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_are_equivalent(key, "[BH2-](c1ccccc1)c1ccccc1"));
+    ASSERT_TRUE(smiles_get_murcko_scaffold("O=C1[C-](O)C(=O)OC1C", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_are_equivalent(key, "O=C1[CH-]C(=O)OC1"));
+    ASSERT_TRUE(smiles_get_murcko_scaffold("c1ccc([C](C)c2ccccc2)cc1", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_are_equivalent(key, "[CH](c1ccccc1)c1ccccc1"));
+    ASSERT_TRUE(smiles_get_murcko_scaffold("CC[N+]12CCS[Tc-]1(O)(Sc3ccccc3)SCC2", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_are_equivalent(key, "C1CS[Tc-]2([NH+]1CCS2)Sc3ccccc3"));
+    ASSERT_TRUE(smiles_get_murcko_scaffold("CCCCCCCC[Sn]1(CCCCCCCC)OC(=O)CS1", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_are_equivalent(key, "O=C1CS[Sn]O1"));
+    /* Isotopes stripped in Murcko scaffold */
+    ASSERT_TRUE(smiles_get_murcko_scaffold("c1ccc([13CH2]c2ccccc2)cc1", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_get_murcko_scaffold("c1ccc(Cc2ccccc2)cc1", key2, sizeof(key2), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(strcmp(key, key2) == 0);
+    /* Permutation-invariant Murcko scaffold keys for symmetric cages/polycycles */
+    ASSERT_TRUE(smiles_get_murcko_scaffold("CC12CC3CC(C1)CC(N)(C3)C2", key, sizeof(key), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(smiles_get_murcko_scaffold("NC12CC3CC(C1)CC(C)(C3)C2", key2, sizeof(key2), error, sizeof(error)) == CCHEM_OK);
+    ASSERT_TRUE(strcmp(key, key2) == 0);
+
+    const char* smiles[] = {"C1CC1/C=C/C2CC2", "C1CC1C=CC2CC2", "C1CC1CC2CC2",
+                            "CCO", "CC", "C1CCCCC1", "C[C@H]1CCCCC1"};
+    split_options_t opts = SPLIT_OPTIONS_DEFAULT;
+    opts.num_threads = 2;
+    split_result_t* result = splitter_scaffold_split(smiles, 7, &opts, error, sizeof(error));
+    ASSERT_NOT_NULL(result);
+    ASSERT_TRUE(result->num_scaffolds == 4);
+    ASSERT_TRUE(result->assignments[0].split_idx == result->assignments[1].split_idx);
+    ASSERT_TRUE(result->assignments[5].split_idx == result->assignments[6].split_idx);
+    split_result_free(result);
+
+    opts.num_splits = SPLITTER_MAX_SPLITS + 1;
+    ASSERT_TRUE(splitter_random_split(7, &opts) == NULL);
+    ASSERT_TRUE(splitter_scaffold_split(smiles, 7, &opts, error, sizeof(error)) == NULL);
+    tests_passed++;
+}
+
 int main(void) {
     printf("Running integration tests with real molecules...\n\n");
 
@@ -364,6 +424,7 @@ int main(void) {
     /* Round-trip */
     printf("\nRound-trip tests:\n");
     RUN_TEST(round_trip);
+    RUN_TEST(scaffold_keys);
 
     /* Performance */
     printf("\nPerformance:\n");

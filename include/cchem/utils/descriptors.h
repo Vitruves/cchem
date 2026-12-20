@@ -18,13 +18,13 @@
 #include "cchem/canonicalizer/molecule.h"
 
 /* Maximum number of registered descriptors */
-#define MAX_DESCRIPTORS 2048
+#define MAX_DESCRIPTORS 8192
 
 /* Maximum descriptor name length */
 #define MAX_DESCRIPTOR_NAME 64
 
 /* Hash table size for fast descriptor lookup (must be power of 2) */
-#define DESC_HASH_TABLE_SIZE 4096
+#define DESC_HASH_TABLE_SIZE 16384
 #define DESC_HASH_TABLE_MASK (DESC_HASH_TABLE_SIZE - 1)
 
 /* Descriptor categories */
@@ -174,9 +174,7 @@ void descriptor_list_all(void);
  * ============================================================================ */
 
 /**
- * Get current cache generation counter
- * Used by descriptor modules to detect when caches should be invalidated
- * @return Current cache generation number
+ * Thread-local batch identifier. Zero means no active batch and no cache reuse.
  */
 uint64_t descriptor_cache_generation(void);
 
@@ -209,6 +207,12 @@ cchem_status_t descriptor_compute_from_smiles(const char* smiles,
                                               descriptor_value_t* value,
                                               char* error_buf,
                                               size_t error_buf_size);
+
+/** Compute a previously resolved descriptor list in the requested order.
+ * Definitions must stay registered for the duration of the call. */
+cchem_status_t descriptors_compute_resolved(const molecule_t* mol,
+                                            const descriptor_def_t* const* defs,
+                                            int count, descriptor_value_t* values);
 
 /**
  * Compute multiple descriptors from a molecule (optimized batch)
@@ -325,25 +329,14 @@ void descriptors_register_electronic(void);
 void descriptors_register_steric(void);
 
 /**
- * Register energetic descriptors (from energetics.c)
- * - Born solvation proxies
- * - Electronic hardness & reactivity (FMO theory)
- * - Hydrophobic effect & cavity formation
- * - Hansen solubility parameters
- * - Linear moments of distribution
- * - Rotational & vibrational entropy
+ * Register empirical energetic indices and Kier flexibility. Linear moments
+ * use each heavy atom's maximum reachable shortest-path distance.
  */
 void descriptors_register_energetic(void);
 
 /**
- * Register bitstring descriptors (from bitstring.c)
- * - Electronic case bits (aromaticity)
- * - Vertical bit integration (columnar)
- * - Horizontal bit dynamics (dipoles)
- * - Atomic density (popcounts)
- * - Structural bit-masks
- * - Information entropy
- * - Electronegativity proxies
+ * Register byte statistics on the parsed SMILES plus three atom-based
+ * summaries (HeteroCharSum, ENegPopcount and WeightedElemSum).
  */
 void descriptors_register_bitstring(void);
 
@@ -399,13 +392,13 @@ int descriptors_compute_fractional_all(const molecule_t* mol, descriptor_value_t
  * - MinHash signatures (MinHash0-7)
  * - Window statistics (HashWindowMin, HashWindowMax, HashWindowMean)
  * - Order-sensitive (HashPosWeight, HashXorChain, HashTransition)
- * - Ionizable patterns (HashAcidic, HashBasic, HashIonizable)
+ * - Literal text patterns (HashAcidic, HashBasic, HashIonizable)
  */
 void descriptors_register_hash(void);
 
 /**
  * Batch compute all hash descriptors (30 descriptors)
- * Single pass through SMILES string using xxHash.
+ * The supplied SMILES spelling is significant.
  */
 int descriptors_compute_hash_all(const molecule_t* mol, descriptor_value_t* values);
 
@@ -463,8 +456,8 @@ int descriptors_compute_energetic_all(const molecule_t* mol, descriptor_value_t*
 int descriptors_compute_steric_all(const molecule_t* mol, descriptor_value_t* values);
 
 /**
- * Batch compute all count descriptors (83 descriptors)
- * Single pass through atoms and bonds.
+ * Legacy count layout (82 counts and one reserved zero).
+ * For arbitrary columns use descriptors_compute_batch().
  */
 int descriptors_compute_counts_all(const molecule_t* mol, descriptor_value_t* values);
 
@@ -565,7 +558,7 @@ void descriptors_register_atompairs(void);
 /**
  * Register BCUT eigenvalue descriptors (from bcut.c)
  * - Burden matrix eigenvalues weighted by mass, charge, EN, polarizability, etc.
- * - 48 descriptors (8 properties × 6 eigenvalues)
+ * - 54 descriptors (9 properties × 6 eigenvalues)
  */
 void descriptors_register_bcut(void);
 
@@ -613,10 +606,7 @@ void descriptors_register_eta(void);
 
 /**
  * Register Ring Complexity descriptors (from ringcomplexity.c)
- * - Ring size distribution
- * - Fusion patterns (fused, spiro, bridgehead)
- * - Ring complexity indices
- * - 18 descriptors
+ * - Additional ring counts, fusion and complexity indices (9)
  */
 void descriptors_register_ringcomplexity(void);
 
@@ -632,7 +622,7 @@ void descriptors_register_ringcomplexity(void);
 void descriptors_register_cpsa(void);
 
 /**
- * Register Extended BCUT descriptors (from bcut_ext.c)
+ * Register extended BCUT descriptors (from bcut.c)
  * - Electron affinity, covalent radius, valence electrons
  * - VdW volume, oxidation state, lone pairs
  * - Aromatic flag, ring count
@@ -685,6 +675,210 @@ void descriptors_register_framework(void);
  * - 34 descriptors
  */
 void descriptors_register_constitutional(void);
+
+/** Register the six Abraham solute parameters (Platts group estimates). */
+void descriptors_register_mlfer(void);
+
+/** Unordered pairs of pharmacophore features, at distances 1 to 10. */
+void descriptors_register_pharm2d(void);
+
+/** Register medicinal chemistry and pharmacology descriptors (from medchem.c):
+ * QED, ADME rules (Veber/Egan/Ghose/Muegge/Ro3/Pfizer/GSK/GoldenTriangle/bRo5),
+ * CNS/BBB/P-gp (Wager MPO, Clark logBB, Rule of 4), PFI, ESOL, MCE-18,
+ * ionization & liability flags (24 descriptors). */
+void descriptors_register_medchem(void);
+
+/** Register extended general cheminformatics descriptors (from general_ext.c):
+ * distance/degree topological indices (WienerPolarity, Harary, Petitjean,
+ * EccentricConnectivity, Szeged, Mostar, PIv, Bonchev-Trinajstic, Sombor,
+ * Forgotten, GA, SDD, ISI, AZI, Platt, mZagreb1/2, VAdjMat), spectral/Laplacian
+ * indices (Estrada, LaplacianEnergy, Kirchhoff, LogSpanningTreeCount,
+ * SpectralGap, Bipartivity), spatial complexity (SPS/nSPS), volumetric
+ * (VABCVolume, McGowanVolume), electronic (HeavyAtomMolWt, NumValenceElectrons,
+ * NumRadicalElectrons) and topological symmetry (35 descriptors). */
+void descriptors_register_general_ext(void);
+
+/** Register first-principles ADME descriptors (from adme_ext.c):
+ * IMHB 5/6-ring & donor shielding, hydrophobic-polar segregation & patches,
+ * hERG/CYP2D6/zwitterion/lysosomal pharmacophore geometry, enzyme-specific
+ * metabolic sites (UGT, CES, AO, CYP O/N-dealkylation, aromatic OH,
+ * benzylic/allylic, S/N-oxidation), crystal-packing & permeability motifs
+ * (34 descriptors, zero dependence on other descriptors). */
+void descriptors_register_adme_ext(void);
+
+/** Register physicochemical graph-theoretic descriptors (from physchem_graph.c):
+ * heteroatom Huckel MO quantum pi-theory (HOMO/LUMO/gap/pi-energy/delocalization/
+ * chemical potential/electrophilicity), Sanderson & EEM global electrostatics,
+ * Pauling bond ionicity & covalent-metric geometry & BDE thermochemistry,
+ * London C6 dispersion & Clausius-Mossotti polarizability density, mass-weighted
+ * Badger vibrational normal modes & bond-order weighted resistance diameter
+ * (28 descriptors). */
+void descriptors_register_physchem_graph(void);
+
+/** Register non-covalent molecular recognition & supramolecular descriptors
+ * (from noncovalent.c): halogen sigma-hole & belt, chalcogen sigma-hole &
+ * 1,4/1,5 S...O/N locks, pnictogen/tetrel/pi-hole, aromatic pi-pi stacking,
+ * ring quadrupole moment (cation-pi, anion-pi, complementarity), CH-pi, S-pi,
+ * multipolar F, amide-pi, metal binding/chelation/heme coordination, Lewis
+ * acids, hinge dyads, water bridges & interaction richness (30 descriptors). */
+void descriptors_register_noncovalent(void);
+
+/** Register universal classic QSAR/QSPR descriptors (from qsar_classic.c):
+ * Galvez topological charge indices (GGI1-10, JGI1-10, JGT10), Molecular
+ * Distance-Edge vector (MDEC/MDEO/MDEN), Barysz weighted matrix spectral
+ * descriptors (DzZ, Dzp, Dzse) and Distance/Adjacency spectral invariants
+ * (57 descriptors). */
+void descriptors_register_qsar_classic(void);
+
+/** Register additional universal classic QSAR/QSPR descriptors (from qsar_classic2.c):
+ * simple & bond-order-weighted path counts (MPC2-8, TMPC8, piPC1-8, TpiPC8),
+ * Basak weighted information content (MIC0-2, ZMIC0-2, BIC0-2), and leading
+ * eigenvector matrix indices VE1/VE2/VR1/VR2 on A, D, and DzZ (38 descriptors). */
+void descriptors_register_qsar_classic2(void);
+
+/** Register SIMD NEON-native universal QSAR/QSPR descriptors (from qsar_simd.c):
+ * 2D topological RDF (20), centered topological cross-correlations (16),
+ * multiscale symmetric graph diffusion & wavelet band-pass fields (16), and
+ * topological Coulomb/Yukawa/London/Debye energies & 2D multipole moments (12)
+ * (64 descriptors). */
+void descriptors_register_qsar_simd(void);
+
+/** Register original high-QSAR first-principles descriptors (from qsar_orig.c):
+ *  Micro-pKa/Multi-pH speciation, COSMO-2D/GB-2D/LSER, AFPSA/ChemSurf32,
+ *  13-pair PhRDF, CosmoRDF, 3-point TriRDF, Murcko Zone3, MDS-2D & USRCAT-2D,
+ *  Effective Resistance, ArRing contrast, Warhead MicroEnv, Field ATS & GIN/WL,
+ *  Chebyshev GFT, SubPair, TopoTorsion, Triplets, and Vol/Crowd shells (551). */
+void descriptors_register_qsar_orig(void);
+
+/** Register spectral-distance dumbbell, ring-regiochemistry, bitopic-linker,
+ *  scaffold-architecture, and Brandes betweenness descriptors (from qsar_bitopic.c, 216). */
+void descriptors_register_qsar_bitopic(void);
+
+/** Register NEON-native 12-role sharp/Yukawa interaction tensor, 3-hop anisotropic
+ *  bond-order message-passing, and 4-lane Quad-SoA variational chemical-patch
+ *  spectral descriptors (from qsar_tensor.c, 234). */
+void descriptors_register_qsar_tensor(void);
+
+/** Register NEON-native untouched-physics descriptors: Ollivier/Forman Ricci curvature,
+ *  elastic phonon normal modes & thermal B-factors, spectral dimension & CTQW, 0D
+ *  persistent homology barcodes, and 2D Generalized-Born solvation (from qsar_physics.c, 128). */
+void descriptors_register_qsar_physics(void);
+
+/** Register NEON-native untouched-domain descriptors: intramolecular H-bonding &
+ *  RAHB polar shielding (HBShield_, 14), hypervalent semi-polar dipoles & lactam
+ *  resonance (DipoleRes_, 14), 1-WL graph symmetry & Carnelley crystal packing
+ *  (Crystal_, 14), and compact 2D COSMO-RS + Cheeger p-Laplacian core (14)
+ *  (from qsar_infogeo.c, 56). */
+void descriptors_register_qsar_infogeo(void);
+
+/** Register NEON-native protein-ligand steric occlusion, biaryl dihedral twist &
+ *  aromatic ortho/meta/para positional isomerism descriptors (StericOcc_, 16)
+ *  (from qsar_binding.c). */
+void descriptors_register_qsar_binding(void);
+
+/** Register NEON-native collinearity-screened orthogonal topological-field &
+ *  conformational-hinge descriptors: Torsion2D_ (12), WalkAsym_ (8), Kirchhoff_ (4),
+ *  and RingDual_ (4) (from qsar_topo_fields.c, 28). */
+void descriptors_register_qsar_topo_fields(void);
+
+/** Register NEON-native frontier low-collinearity multi-domain descriptors:
+ *  Chiral3D_, MetabSOM_, TautPka_, AnisoNC_, InfoWalk_, and TopoShape_
+ *  (from qsar_frontier.c). */
+void descriptors_register_qsar_frontier(void);
+
+/** Register NEON-native frontier-2 low-collinearity multi-domain descriptors:
+ *  Hodge_, WaterShell_, RotFlex_, MotifGeo_, SpecMom_, and GraphDyn_
+ *  (from qsar_frontier2.c). */
+void descriptors_register_qsar_frontier2(void);
+
+/** Register NEON-native self-contained first-principles specialized-chemistry
+ *  champions (50 selected from 300 across VSEPR, Baeyer strain, NBO, HSAB DFT,
+ *  Schomaker-Stevenson metric, Clar/pi-circuits, Sterimol/SambVca, VSEPR dipoles/C6,
+ *  Gordy vibrational stiffness, and Pauling chemoselective sites; from qsar_chemphys.c). */
+void descriptors_register_qsar_chemphys(void);
+
+/** Register site-conditioned shells and competing chemical neighborhoods. */
+void descriptors_register_qsar_context(void);
+
+/** Register direct local projections of the heteroatom Huckel Hamiltonian. */
+void descriptors_register_pi_response(void);
+
+/** Register classic published RDKit 2D descriptors (from rdkit_classic.c, 25):
+ * MaxAbs/MinAbs E-State & Gasteiger partial charge extrema, Hall-Kier Chi0n-4n,
+ * Rogers-Hahn Morgan fingerprint densities (r=1..3), NEON Bonchev-Trinajstic
+ * Ipc/AvgIpc, Lipinski NHOH/NO counts, ring subtypes, amide/stereo counts & Phi. */
+void descriptors_register_rdkit_classic(void);
+
+/** Register all 85 classic published RDKit Fragment Descriptors (fr_*, from
+ * rdkit_fragments.c) with ARM NEON single-atom vectorization. */
+void descriptors_register_rdkit_fragments(void);
+
+/** Register 88 original self-contained low-collinearity ARM NEON descriptors
+ * (from qsar_bitgraph.c): canonical WL bit-hash & Bloom invariants, canonical
+ * DFS graph byte-code compression, bit-parallel neighborhood/cycle motifs,
+ * dihedral/5-path polarity & Walsh-Hadamard projections, onion peeling &
+ * random-walk Markov MI, and local field dispersion geometry. */
+void descriptors_register_qsar_bitgraph(void);
+
+/** Exact Rogers & Hahn (2010) Morgan / ECFP circular fingerprint with bond-set
+ * deduplication per radius. Same output buffer contract as
+ * molecule_circular_fingerprint(). */
+int molecule_morgan_fingerprint(const molecule_t* mol, int radius,
+                                uint64_t* ids, size_t capacity);
+
+/** Circular fingerprint seeded with pharmacophore roles. Same count and
+ * buffer convention as molecule_circular_fingerprint. At radius zero
+ * the ID is a bit mask, in order D, A, P, N, L, X, R from the low bit.
+ * R marks aromatic atoms here. Pair descriptors use one site per ring. */
+int molecule_pharmacophore_fingerprint(const molecule_t* mol, int radius,
+                                       uint64_t* ids, size_t capacity);
+
+/**
+ * WaveFP — Kuramoto Characteristic-Wave Oscillator Fingerprint (original).
+ *
+ * Continuous, multi-octave, phase-coupled molecular wave interference
+ * fingerprint in pure C11. Each heavy atom's 16D physicochemical state is
+ * lifted onto a K-torus via orthogonal multi-scale harmonic probes spanning
+ * 8 octaves (macro-extensive thermodynamic integrals through ultra-sharp
+ * local pharmacophore discrimination) and refined for `radius` steps via
+ * nonlinear Kuramoto phase coupling with bond-order resonant phase shifts
+ * (aromatic pi/3 gives constructive 4n+2 Huckel standing-wave resonance).
+ *
+ * Output size is (radius + 1) * 2 * channels floats.
+ * Pass out == NULL to query the required length.
+ * `radius` must be in [0, CCHEM_WAVE_FP_MAX_RADIUS].
+ * `channels` must be a multiple of 64 in [64, CCHEM_WAVE_FP_MAX_CHANNELS].
+ * Invariant to atom ordering, explicit/implicit H, and Kekule/aromatic form.
+ */
+#define CCHEM_WAVE_FP_DEFAULT_RADIUS   3
+#define CCHEM_WAVE_FP_DEFAULT_CHANNELS 128
+#define CCHEM_WAVE_FP_MAX_RADIUS       4
+#define CCHEM_WAVE_FP_MAX_CHANNELS     256
+
+int molecule_wave_fingerprint(const molecule_t* mol, int radius, int channels,
+                              float* out, size_t capacity);
+
+/**
+ * Bit-Parallel 2D Property Autocorrelation Fingerprint (literature).
+ *
+ * Implements Broto-Moreau (ATS), Centered Broto-Moreau (ATSC), Moran (MATS),
+ * and Geary (GATS) 2D topological autocorrelations (Todeschini & Consonni)
+ * plus linear property sums across 10 physicochemical weighting schemes
+ * (Crippen LogP, Crippen MR, Ertl TPSA, Pauling EN, Polarizability, McGowan
+ * Volume, H-Bond polarity, Ionization/Aromaticity, Kier-Hall Intrinsic State,
+ * and 2-step Inductive Partial Charge) for lags 0..7 (310 floats total).
+ * Uses a 64-bit word-parallel BFS engine for heavy graphs up to 64 atoms.
+ *
+ * Pass out == NULL to query the required length (CCHEM_AUTOCORR2D_FP_SIZE).
+ */
+#define CCHEM_AUTOCORR2D_FP_SIZE 310
+
+int molecule_autocorr2d_fingerprint(const molecule_t* mol, float* out, size_t capacity);
+
+/** Fast continuous fingerprint similarity & distance metrics (pure C / SIMD). */
+double fingerprint_cosine_similarity(const float* a, const float* b, size_t len);
+double fingerprint_tanimoto_continuous(const float* a, const float* b, size_t len);
+double fingerprint_l2_distance_sq(const float* a, const float* b, size_t len);
 
 /**
  * Batch compute all constitutional extension descriptors (34 descriptors)

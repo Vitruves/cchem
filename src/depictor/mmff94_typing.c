@@ -600,6 +600,7 @@ mmff94_context_t* mmff94_context_create(const molecule_t* mol) {
 void mmff94_context_free(mmff94_context_t* ctx) {
     if (!ctx) return;
 
+    mmff94_cache_free(ctx->cache);
     free(ctx->atom_data);
     free(ctx->bond_type_i);
     free(ctx->bond_type_j);

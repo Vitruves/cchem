@@ -1,0 +1,73 @@
+name: Update Clones Badge
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-clones:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch GitHub clone traffic and update badge JSON
+        env:
+          GH_TOKEN: ${{ secrets.TRAFFIC_TOKEN || github.token }}
+        run: |
+          python3 - << 'PY'
+          import json, os, urllib.request
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/traffic/clones",
+              headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  data = json.loads(resp.read().decode())
+          except Exception as exc:
+              print(f"Skipping update (set TRAFFIC_TOKEN PAT with repo scope for traffic API): {exc}")
+              raise SystemExit(0)
+
+          START_DATE = "2026-12-20"
+          hist_path = Path("docs/badges/clones_history.json")
+          hist = json.loads(hist_path.read_text()) if hist_path.exists() else {}
+          hist = {k: v for k, v in hist.items() if k >= START_DATE}
+          for entry in data.get("clones", []):
+              day = entry["timestamp"][:10]
+              if day < START_DATE:
+                  continue
+              prev = hist.get(day, {"count": 0, "uniques": 0})
+              hist[day] = {
+                  "count": max(prev["count"], int(entry["count"])),
+                  "uniques": max(prev["uniques"], int(entry["uniques"])),
+              }
+          hist = dict(sorted(hist.items()))
+          hist_path.write_text(json.dumps(hist, indent=2) + "\n")
+
+          total_clones = sum(v["count"] for v in hist.values())
+          total_uniques = sum(v["uniques"] for v in hist.values())
+          badge = {
+              "schemaVersion": 1,
+              "label": f"clones since {START_DATE}",
+              "message": f"{total_clones:,} ({total_uniques:,} unique)",
+              "color": "06b6d4",
+              "namedLogo": "git",
+              "logoColor": "white",
+          }
+          Path("docs/badges/clones.json").write_text(json.dumps(badge, indent=2) + "\n")
+          print("Updated clones badge:", badge["message"])
+          PY
+
+      - name: Commit updated badge if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/badges/clones.json docs/badges/clones_history.json
+          git diff --cached --quiet || (git commit -m "chore: update clones traffic badge" && git push)

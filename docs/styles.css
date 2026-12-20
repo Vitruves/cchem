@@ -1,0 +1,279 @@
+/* cchem site. Black page, white type, and one idea: everything cchem computes
+   is a dot. The letter C of the first screen is made of one dot per descriptor
+   and scrolling rearranges it into the descriptor field. The only colour
+   outside the charts is the cyan-to-emerald of the logo. */
+
+:root {
+  --black: #000000;
+  --raised: #0a0a0c;
+  --ink: #ffffff;
+  --ink-2: #a1a5ad;
+  --ink-3: #7f848d;
+  --rule: #1d1e22;
+  --rule-strong: #34363c;
+  --cyan: #22d3ee;
+  --emerald: #34d399;
+
+  /* chart series, validated on #000 in this order */
+  --s-cchem: #00a888;
+  --s-pycchem: #22d3ee;
+  --s-rdkit: #e76624;
+  --s-openbabel: #a78bfa;
+  --s-mordred: #338ced;
+  --s-padel: #d28e05;
+
+  --sans: "Geist", "Helvetica Neue", Arial, sans-serif;
+  --mono: "Geist Mono", ui-monospace, Menlo, Consolas, monospace;
+  --wide: 1160px;
+  --gutter: clamp(18px, 4.5vw, 72px);
+  --edge: max(var(--gutter), calc((100vw - var(--wide)) / 2));   /* left and right edge of the content */
+  --top: 58px;
+}
+
+* { box-sizing: border-box; }
+
+html { background: var(--black); color-scheme: dark; scroll-behavior: smooth; scroll-padding-top: var(--top); }
+
+body {
+  margin: 0;
+  background: var(--black);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 17px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+a { color: var(--ink); text-decoration-color: var(--rule-strong); text-underline-offset: 4px; }
+a:hover { text-decoration-color: var(--ink); }
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; border-radius: 4px; }
+
+code, pre { font-family: var(--mono); }
+p code { font-size: 0.88em; padding: 0.1em 0.4em; border: 1px solid var(--rule-strong); border-radius: 6px; }
+
+.ic { width: 1.1em; height: 1.1em; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+.skip { position: absolute; left: -999px; top: 8px; background: var(--ink); color: var(--black); padding: 8px 12px; z-index: 20; }
+.skip:focus { left: 8px; }
+
+/* Header ------------------------------------------------------------------ */
+.top {
+  position: sticky; top: 0; z-index: 10;
+  display: flex; align-items: center; gap: 30px;
+  height: var(--top); padding: 0 var(--edge);
+  background: rgba(0, 0, 0, 0.72);
+  -webkit-backdrop-filter: saturate(160%) blur(14px);
+  backdrop-filter: saturate(160%) blur(14px);
+}
+.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 650; font-size: 1.08rem; letter-spacing: -0.02em; }
+.brand img { display: block; }
+.top-nav { display: flex; gap: 26px; margin: 0 auto; font-size: 0.9rem; }
+.top-nav a, .top-links a { color: var(--ink-2); text-decoration: none; }
+.top-nav a:hover, .top-links a:hover { color: var(--ink); }
+.top-links { display: flex; align-items: center; gap: 20px; font-size: 0.9rem; }
+.top-links .pill { color: var(--black); background: var(--ink); padding: 7px 16px; border-radius: 999px; font-weight: 600; }
+.top-links .pill:hover { color: var(--black); background: #dcdde0; }
+
+/* Shared type ------------------------------------------------------------- */
+h2 {
+  margin: 0;
+  font-weight: 620; font-size: clamp(2.1rem, 4.7vw, 4.1rem);
+  line-height: 1.02; letter-spacing: -0.045em;
+  text-wrap: balance;
+}
+.sub { max-width: 44ch; margin: 0; font-size: clamp(1.02rem, 1.35vw, 1.2rem); line-height: 1.45; color: var(--ink-2); text-wrap: pretty; }
+.caption { max-width: 70ch; margin: 22px auto 0; font-size: 0.88rem; color: var(--ink-3); text-align: center; }
+.note { margin: 0 0 16px; font-size: 0.92rem; color: var(--ink-2); }
+
+/* Stage: the C and the descriptor field ----------------------------------- */
+/* The stage is taller than the window; its content stays in place while the
+   extra height scrolls by, and that scroll drives the dots. */
+.stage { position: relative; margin-top: calc(-1 * var(--top)); }
+.js .stage.is-live { height: 240vh; }
+.stage-pin { position: relative; }
+.js .stage.is-live .stage-pin { position: sticky; top: 0; height: 100vh; height: 100svh; overflow: hidden; }
+
+#field-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: none; }
+.js .stage.is-ready #field-canvas { display: block; }
+
+.hero-copy {
+  position: relative;
+  display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr); align-items: center; gap: 0 4vw;
+  min-height: 100vh; min-height: 100svh;
+  padding: calc(var(--top) + 24px) var(--edge) 72px;
+}
+.js .stage.is-live .hero-copy { position: absolute; inset: 0; min-height: 0; }
+.hero-text { max-width: 640px; }
+h1 {
+  margin: 0;
+  font-weight: 640; font-size: clamp(2.9rem, 6.6vw, 6.4rem);
+  line-height: 0.95; letter-spacing: -0.055em;
+  text-wrap: balance;
+}
+.triple { margin: 26px 0 0; font-size: clamp(1.2rem, 2vw, 1.75rem); font-weight: 520; letter-spacing: -0.025em; line-height: 1.15; }
+.lede { max-width: 50ch; margin: 18px 0 0; font-size: clamp(1.02rem, 1.3vw, 1.18rem); line-height: 1.45; color: var(--ink-2); text-wrap: pretty; }
+
+.cta { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 26px; margin-top: 34px; }
+.cmd {
+  display: inline-flex; align-items: center; gap: 14px; padding: 14px 20px 14px 24px;
+  font: inherit; color: var(--ink); background: var(--black); cursor: pointer;
+  border: 1px solid var(--rule-strong); border-radius: 999px;
+}
+.cmd:hover { border-color: var(--ink); }
+.cmd code { font-size: 0.98rem; }
+.cmd .ic { color: var(--ink-2); }
+.cmd-done { font-size: 0.82rem; color: var(--emerald); }
+.cmd-done:empty { display: none; }
+.link { font-size: 1rem; color: var(--ink-2); }
+
+/* The sentence about the dots is only shown with the C that is made of them. */
+html:not(.js) .live-only, .stage.is-ready:not(.is-live) .live-only { display: none; }
+
+/* Where the C sits. Until the canvas is drawing, the logo stands in for it. */
+.c-space { align-self: stretch; min-height: 240px; background: url("assets/logo.svg") center / min(74%, 60vh) no-repeat; }
+.js .stage.is-live.is-ready .c-space { background: none; }
+
+.scroll-hint {
+  position: absolute; left: var(--edge); bottom: 26px;
+  display: none; align-items: center; gap: 8px;
+  font-size: 0.9rem; color: var(--ink-3); text-decoration: none;
+}
+.scroll-hint:hover { color: var(--ink); }
+.js .stage.is-live .scroll-hint { display: inline-flex; }
+
+.field-copy {
+  position: relative;
+  display: flex; flex-direction: column; align-items: center; text-align: center;
+  padding: 12vh var(--gutter) 6vh;
+}
+.js .stage.is-live .field-copy { position: absolute; inset: 0; padding: calc(var(--top) + 3.2vh) var(--gutter) 2.6vh; opacity: 0; visibility: hidden; }
+html:not(.js) .field-copy { display: none; }
+.field-copy h2 { font-size: clamp(1.9rem, 4.2vw, 3.6rem); }
+.field-copy > .controls { margin-top: clamp(14px, 2.6vh, 26px); }
+.field-space { width: min(var(--wide), 100%); height: min(58vh, 540px); margin: clamp(12px, 2.4vh, 26px) 0; touch-action: pan-y; }
+.js .stage.is-live .field-space { flex: 1 1 0; height: auto; min-height: 120px; }
+
+/* The three pickers share one place, as tall as the tallest, so the grid never moves when the lens changes. */
+.picker-slot { display: grid; max-width: 100%; }
+.picker { grid-area: 1 / 1; min-width: 0; display: flex; flex-wrap: wrap; justify-content: center; align-items: center; align-content: center; gap: 6px 8px; }
+.picker[hidden] { visibility: hidden; }
+.picker button { font: inherit; font-size: 0.88rem; color: var(--ink-2); background: var(--black); border: 1px solid var(--rule-strong); border-radius: 999px; padding: 6px 14px; cursor: pointer; white-space: nowrap; }
+.picker button b { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; margin-left: 6px; }
+.picker button:hover, .picker button.is-on { border-color: var(--ink); color: var(--ink); }
+.molecules button { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 16px 8px; border-radius: 16px; }
+.molecules img { display: block; width: 128px; height: 68px; object-fit: contain; }
+.key span { display: inline-flex; align-items: center; gap: 8px; margin: 0 10px; font-size: 0.9rem; color: var(--ink-2); }
+.key i { width: 10px; height: 10px; border-radius: 50%; background: var(--cyan); opacity: 0.22; }
+.key i.is-on { opacity: 1; }
+.field-note { max-width: 70ch; height: 4.5em; overflow: hidden; margin: clamp(10px, 1.8vh, 18px) auto 0; font-size: 0.95rem; line-height: 1.5; color: var(--ink-2); text-wrap: pretty; }
+.field-note b { color: var(--ink); font-weight: 600; }
+
+.stage-end { position: absolute; left: 0; bottom: calc(100vh - var(--top)); width: 1px; height: 1px; }
+.stage:not(.is-live) .stage-end { bottom: auto; top: 100vh; }
+
+/* Controls ---------------------------------------------------------------- */
+.controls { display: inline-flex; flex-wrap: wrap; justify-content: center; gap: 2px; padding: 4px; border: 1px solid var(--rule-strong); border-radius: 24px; background: var(--black); }
+.seg { font: inherit; font-size: 0.92rem; font-weight: 500; color: var(--ink-2); background: none; border: 0; border-radius: 999px; padding: 8px 17px; cursor: pointer; }
+.seg:hover { color: var(--ink); }
+.seg.is-on { color: var(--black); background: var(--ink); }
+.controls-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px 14px; margin-bottom: 34px; }
+
+/* Bands: one statement, one figure ---------------------------------------- */
+.band { padding: 15vh var(--edge) 12vh; }
+/* A row of dots separates the sections. */
+.band::before { content: ""; display: block; height: 5px; margin-bottom: 13vh; background: radial-gradient(circle at center, var(--rule-strong) 0 1.6px, transparent 2.2px) left center / 14px 5px repeat-x; }
+.band-head { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); align-items: end; gap: 22px 6vw; }
+
+pre { margin: 0 0 16px; padding: 22px 24px; text-align: left; background: var(--raised); border: 1px solid var(--rule); border-radius: 16px; overflow-x: auto; font-size: 0.86rem; line-height: 1.62; }
+pre code { font-size: inherit; color: var(--ink); white-space: pre; }
+
+/* Figures and charts ------------------------------------------------------ */
+.figure { margin-top: 9vh; text-align: center; }
+.figure > .controls { margin-bottom: 34px; }
+.chart { position: relative; text-align: left; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart text { font-family: var(--sans); fill: var(--ink-2); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.chart .t-strong { fill: var(--ink); font-weight: 600; }
+.chart .t-title { fill: var(--ink); font-weight: 650; font-size: 14.5px; }
+.chart .t-dim { fill: var(--ink-3); }
+.chart .grid { stroke: var(--rule); stroke-width: 1; }
+.chart .axis { stroke: var(--rule-strong); stroke-width: 1; }
+.chart-empty { display: grid; place-items: center; min-height: 300px; padding: 24px; text-align: center; border: 1px dashed var(--rule-strong); border-radius: 20px; color: var(--ink-3); }
+.chart-empty strong { display: block; margin-bottom: 6px; color: var(--ink-2); font-weight: 600; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 0 0 18px; font-size: 0.9rem; color: var(--ink-2); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.legend i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.legend svg { width: 26px; height: 10px; }
+.tip {
+  position: absolute; pointer-events: none; z-index: 5; min-width: 150px; padding: 10px 12px;
+  background: #101114; border: 1px solid var(--rule-strong); border-radius: 10px; font-size: 0.82rem; line-height: 1.5; color: var(--ink-2);
+  text-align: left; font-variant-numeric: tabular-nums; opacity: 0; transition: opacity 80ms;
+}
+.tip.is-on { opacity: 1; }
+.tip b { color: var(--ink); font-weight: 600; }
+.tip .row { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+.tip .row i { width: 9px; height: 9px; border-radius: 2px; flex: none; }
+.tip .row span:last-child { margin-left: auto; padding-left: 14px; color: var(--ink); }
+.field-copy .tip { width: max-content; max-width: min(300px, 100% - 16px); }
+.tip .name { display: block; font-family: var(--mono); color: var(--ink); overflow-wrap: anywhere; }
+
+.protocol { max-width: 760px; margin-top: 9vh; }
+.protocol h3 { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; font-size: 1.15rem; font-weight: 620; letter-spacing: -0.015em; }
+.protocol h3 .ic { color: var(--emerald); }
+.protocol p { margin: 0 0 12px; color: var(--ink-2); }
+.protocol ul { margin: 0 0 12px; padding-left: 1.1em; color: var(--ink-2); font-size: 0.97rem; }
+.protocol li { margin-bottom: 8px; }
+
+details.raw { margin-top: 6vh; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+details.raw summary { display: flex; align-items: center; gap: 10px; padding: 18px 0; cursor: pointer; font-weight: 600; list-style: none; }
+details.raw summary::-webkit-details-marker { display: none; }
+details.raw summary::after { content: "Show"; margin-left: auto; font-weight: 400; font-size: 0.88rem; color: var(--ink-3); }
+details.raw[open] summary::after { content: "Hide"; }
+details.raw h4 { margin: 20px 0 10px; font-size: 1rem; font-weight: 620; }
+
+table { width: 100%; border-collapse: collapse; font-size: 0.92rem; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; vertical-align: top; padding: 10px 18px 10px 0; border-bottom: 1px solid var(--rule); }
+thead th { font-weight: 550; font-size: 0.84rem; color: var(--ink-2); border-bottom-color: var(--rule-strong); }
+tbody th { font-weight: 550; }
+table.raw-table td { text-align: right; color: var(--ink-2); white-space: nowrap; }
+table.raw-table th:not(:first-child) { text-align: right; }
+table.raw-table td.best { color: var(--ink); font-weight: 650; }
+.table-scroll { overflow-x: auto; margin-bottom: 28px; }
+.pending-block { color: var(--ink-3); }
+
+/* Install ----------------------------------------------------------------- */
+.install { margin-top: 9vh; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px; }
+.install h3 { margin: 0 0 16px; font-size: 1.3rem; font-weight: 620; letter-spacing: -0.02em; }
+.col { min-width: 0; }
+
+/* Footer ------------------------------------------------------------------ */
+.foot { padding: 30px var(--gutter) 52px; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 28px; border-top: 1px solid var(--rule); font-size: 0.9rem; color: var(--ink-3); }
+.foot a { color: var(--ink-2); text-decoration: none; }
+.foot a:hover { color: var(--ink); }
+
+/* Small screens ----------------------------------------------------------- */
+@media (max-width: 900px) {
+  .top-nav { display: none; }
+  .top-links { margin-left: auto; }
+  .hero-copy { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; align-items: end; gap: 3vh 0; padding-bottom: 64px; }
+  .c-space { grid-row: 1; min-height: 200px; background-size: min(62%, 34vh); }
+  .hero-text { grid-row: 2; }
+  .band-head { grid-template-columns: minmax(0, 1fr); }
+  .install { grid-template-columns: minmax(0, 1fr); gap: 34px; }
+  /* One row that scrolls sideways; it fades out on the right to show there is more. */
+  .picker { flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; scrollbar-width: none; padding: 0 34px 2px 0; -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 34px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 34px), transparent); }
+  .molecules img { width: 84px; height: 46px; }
+  .picker::-webkit-scrollbar { display: none; }
+}
+@media (max-width: 640px) {
+  body { font-size: 16px; }
+  .seg { padding: 7px 12px; font-size: 0.86rem; }
+  .field-copy .seg { padding: 7px 9px; font-size: 0.8rem; }
+  .scroll-hint { bottom: 18px; }
+  .field-note { height: 7.25em; font-size: 0.84rem; line-height: 1.45; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  * { transition: none !important; animation: none !important; }
+}

@@ -322,6 +322,124 @@ static const ring_template_t BUILTIN_TEMPLATES[] = {
 
 static const int NUM_BUILTIN_TEMPLATES = sizeof(BUILTIN_TEMPLATES) / sizeof(BUILTIN_TEMPLATES[0]);
 
+/* ============== Curated Bridged Cage Templates (Exact Graph Isomorphism) ============== */
+
+static const ring_template_t BRIDGED_TEMPLATES[] = {
+    /* Adamantane: 10 atoms, 4 bridgeheads (deg 3) + 6 CH2 bridges (deg 2), diamondoid chair view */
+    {
+        .name = "adamantane",
+        .num_atoms = 10,
+        .ring_sizes = {6, 6, 6, 0, 0, 0, 0, 0},
+        .num_rings = 3,
+        .coords = {
+            {+0.592391, +0.585737}, /* 0 bh */
+            {-0.088450, +0.764527}, /* 1 bh */
+            {-1.144792, -0.328148}, /* 2 bh */
+            {+0.640851, -1.022115}, /* 3 bh */
+            {+0.503941, +1.350263}, /* 4 (0-1) */
+            {-1.233242, +0.436378}, /* 5 (1-2) */
+            {-0.503941, -1.350263}, /* 6 (2-3) */
+            {+1.233242, -0.436378}, /* 7 (3-0) */
+            {-0.552401, +0.257589}, /* 8 (0-2) */
+            {+0.552401, -0.257589}, /* 9 (1-3) */
+        },
+        .adjacency = {
+            {4, 7, 8, -1}, {4, 5, 9, -1}, {5, 6, 8, -1}, {6, 7, 9, -1},
+            {0, 1, -1, -1}, {1, 2, -1, -1}, {2, 3, -1, -1}, {3, 0, -1, -1},
+            {0, 2, -1, -1}, {1, 3, -1, -1}
+        }
+    },
+
+    /* Norbornane (bicyclo[2.2.1]heptane): 7 atoms, classic bridge-on-top perspective */
+    {
+        .name = "norbornane",
+        .num_atoms = 7,
+        .ring_sizes = {5, 5, 0, 0, 0, 0, 0, 0},
+        .num_rings = 2,
+        .coords = {
+            {-0.903827,  0.000000}, /* 0 left bh */
+            {-0.451914, -0.823487}, /* 1 */
+            {+0.552339, -0.823487}, /* 2 */
+            {+0.903827,  0.000000}, /* 3 right bh */
+            {-0.451914, +0.622637}, /* 4 */
+            {+0.552339, +0.622637}, /* 5 */
+            { 0.000000, +0.984168}, /* 6 apex bridge */
+        },
+        .adjacency = {
+            {1, 4, 6, -1}, {0, 2, -1, -1}, {1, 3, -1, -1}, {2, 5, 6, -1},
+            {0, 5, -1, -1}, {3, 4, -1, -1}, {0, 3, -1, -1}
+        }
+    },
+
+    /* Bicyclo[2.2.2]octane / Quinuclidine: 8 atoms, classic barrel perspective */
+    {
+        .name = "bicyclo[2.2.2]octane",
+        .num_atoms = 8,
+        .ring_sizes = {6, 6, 0, 0, 0, 0, 0, 0},
+        .num_rings = 2,
+        .coords = {
+            { 0.000000, +1.142370}, /* 0 top bh */
+            {-0.957415, +0.543986}, /* 1 */
+            {-0.957415, -0.543986}, /* 2 */
+            {+0.130557, +0.413429}, /* 3 */
+            {+0.130557, -0.413429}, /* 4 */
+            {+0.957415, +0.543986}, /* 5 */
+            {+0.957415, -0.543986}, /* 6 */
+            { 0.000000, -1.142370}, /* 7 bot bh */
+        },
+        .adjacency = {
+            {1, 3, 5, -1}, {0, 2, -1, -1}, {1, 7, -1, -1}, {0, 4, -1, -1},
+            {3, 7, -1, -1}, {0, 6, -1, -1}, {5, 7, -1, -1}, {2, 4, 6, -1}
+        }
+    },
+
+    /* Cubane: 8 atoms (all deg 3), classic offset-squares perspective */
+    {
+        .name = "cubane",
+        .num_atoms = 8,
+        .ring_sizes = {4, 4, 4, 4, 4, 0, 0, 0},
+        .num_rings = 5,
+        .coords = {
+            {-0.818495, -0.818495}, /* 0 */
+            {+0.350783, -0.818495}, /* 1 */
+            {+0.350783, +0.350783}, /* 2 */
+            {-0.818495, +0.350783}, /* 3 */
+            {-0.350783, -0.350783}, /* 4 */
+            {+0.818495, -0.350783}, /* 5 */
+            {+0.818495, +0.818495}, /* 6 */
+            {-0.350783, +0.818495}, /* 7 */
+        },
+        .adjacency = {
+            {1, 3, 4, -1}, {0, 2, 5, -1}, {1, 3, 6, -1}, {0, 2, 7, -1},
+            {0, 5, 7, -1}, {1, 4, 6, -1}, {2, 5, 7, -1}, {3, 4, 6, -1}
+        }
+    },
+
+    /* Tropane / Bicyclo[3.2.1]octane: 8 atoms, classic bridge perspective */
+    {
+        .name = "tropane",
+        .num_atoms = 8,
+        .ring_sizes = {5, 6, 0, 0, 0, 0, 0, 0},
+        .num_rings = 2,
+        .coords = {
+            {-0.997020, +0.157424}, /* 0 left bh */
+            {-0.944546, -0.860586}, /* 1 */
+            { 0.000000, -1.311869}, /* 2 */
+            {+0.944546, -0.860586}, /* 3 */
+            {+0.997020, +0.157424}, /* 4 right bh */
+            {-0.503758, +0.923556}, /* 5 */
+            {+0.503758, +0.923556}, /* 6 */
+            { 0.000000, +0.367323}, /* 7 1-atom apex bridge */
+        },
+        .adjacency = {
+            {1, 5, 7, -1}, {0, 2, -1, -1}, {1, 3, -1, -1}, {2, 4, -1, -1},
+            {3, 6, 7, -1}, {0, 6, -1, -1}, {4, 5, -1, -1}, {0, 4, -1, -1}
+        }
+    }
+};
+
+static const int NUM_BRIDGED_TEMPLATES = sizeof(BRIDGED_TEMPLATES) / sizeof(BRIDGED_TEMPLATES[0]);
+
 /* ============== Template Access ============== */
 
 const ring_template_t* template_get_builtin(int* count) {
@@ -408,16 +526,9 @@ static void build_system_adjacency(const layout_context_t* ctx,
         }
     }
 
-    /* Build mapping from molecule atom index to system atom index */
-    int mol_to_sys[MAX_TEMPLATE_ATOMS];
-    for (int i = 0; i < MAX_TEMPLATE_ATOMS; i++) mol_to_sys[i] = -1;
-    for (int i = 0; i < system->num_atoms; i++) {
-        if (system->all_atoms[i] < MAX_TEMPLATE_ATOMS) {
-            mol_to_sys[system->all_atoms[i]] = i;
-        }
-    }
-
-    /* For each atom in system, find its neighbors that are also in system */
+    /* For each atom in system, find its neighbors that are also in system.
+     * Linear scan over system->num_atoms (<= MAX_TEMPLATE_ATOMS = 32) works
+     * for arbitrary global atom indices in large molecules. */
     for (int i = 0; i < system->num_atoms; i++) {
         int mol_atom = system->all_atoms[i];
         const atom_t* atom = &mol->atoms[mol_atom];
@@ -425,8 +536,11 @@ static void build_system_adjacency(const layout_context_t* ctx,
 
         for (int n = 0; n < atom->num_neighbors && adj_idx < 4; n++) {
             int nb = atom->neighbors[n];
-            if (nb < MAX_TEMPLATE_ATOMS && mol_to_sys[nb] >= 0) {
-                adjacency[i][adj_idx++] = mol_to_sys[nb];
+            for (int k = 0; k < system->num_atoms; k++) {
+                if (system->all_atoms[k] == nb) {
+                    adjacency[i][adj_idx++] = k;
+                    break;
+                }
             }
         }
     }
@@ -748,4 +862,49 @@ bool template_apply(layout_context_t* ctx, const ring_system_t* system,
     }
 
     return true;
+}
+
+bool template_solve_bridged_system(const layout_context_t* ctx,
+                                   const ring_system_t* system,
+                                   double* out_x, double* out_y) {
+    if (!ctx || !system || !out_x || !out_y) return false;
+    if (system->num_atoms < 5 || system->num_atoms > MAX_TEMPLATE_ATOMS) return false;
+
+    int sys_adj[MAX_TEMPLATE_ATOMS][4];
+    build_system_adjacency(ctx, system, sys_adj);
+
+    for (int ti = 0; ti < NUM_BRIDGED_TEMPLATES; ti++) {
+        const ring_template_t* templ = &BRIDGED_TEMPLATES[ti];
+        if (system->num_atoms != templ->num_atoms) continue;
+
+        int mapping[MAX_TEMPLATE_ATOMS];
+        int reverse_mapping[MAX_TEMPLATE_ATOMS];
+        bool tmpl_used[MAX_TEMPLATE_ATOMS];
+        for (int i = 0; i < MAX_TEMPLATE_ATOMS; i++) {
+            mapping[i] = -1;
+            reverse_mapping[i] = -1;
+            tmpl_used[i] = false;
+        }
+
+        if (isomorphism_backtrack(0, system->num_atoms, templ->num_atoms,
+                                  sys_adj, templ, mapping, reverse_mapping, tmpl_used)) {
+            double cx = 0.0, cy = 0.0;
+            for (int i = 0; i < system->num_atoms; i++) {
+                int t = mapping[i];
+                out_x[i] = templ->coords[t].x * ctx->bond_length;
+                out_y[i] = templ->coords[t].y * ctx->bond_length;
+                cx += out_x[i];
+                cy += out_y[i];
+            }
+            cx /= system->num_atoms;
+            cy /= system->num_atoms;
+            for (int i = 0; i < system->num_atoms; i++) {
+                out_x[i] -= cx;
+                out_y[i] -= cy;
+            }
+            return true;
+        }
+    }
+
+    return false;
 }

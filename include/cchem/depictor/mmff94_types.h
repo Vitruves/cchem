@@ -161,6 +161,9 @@ typedef struct {
  * MMFF94 Context for Molecule
  * ============================================================================ */
 
+/* Forward declaration for precomputed interaction cache */
+struct mmff94_cache;
+
 typedef struct {
     mmff94_atom_data_t* atom_data;      /* Per-atom typing and charges */
     int num_atoms;                      /* Number of atoms */
@@ -175,6 +178,9 @@ typedef struct {
     /* Cached 1-4 pairs for VDW/electrostatic scaling */
     int* pairs_14;                      /* Flattened 1-4 pair list */
     int num_pairs_14;
+
+    /* Precomputed SoA interaction cache for NEON/fast evaluation */
+    struct mmff94_cache* cache;
 } mmff94_context_t;
 
 /* ============================================================================
@@ -282,6 +288,11 @@ typedef struct {
 /* Context management */
 mmff94_context_t* mmff94_context_create(const molecule_t* mol);
 void mmff94_context_free(mmff94_context_t* ctx);
+void mmff94_cache_free(struct mmff94_cache* cache);
+cchem_status_t mmff94_prepare_cache(const molecule_t* mol, mmff94_context_t* ctx);
+double mmff94_calc_energy_soa(const mmff94_context_t* ctx,
+                              const double* x, const double* y, const double* z,
+                              double* gx, double* gy, double* gz);
 
 /* Atom type assignment */
 cchem_status_t mmff94_assign_types(const molecule_t* mol, mmff94_context_t* ctx);

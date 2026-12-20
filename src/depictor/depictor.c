@@ -4,442 +4,410 @@
  */
 
 #include "cchem/depictor/depictor.h"
+#include "cchem/depictor/layout2d.h"
 #include "cchem/depictor/colors.h"
 #include "cchem/canonicalizer/parser.h"
 #include "cchem/cchem.h"
+#include "../canonicalizer/aromaticity.h"
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static const depictor_options_t DEFAULT_OPTIONS = DEPICTOR_OPTIONS_DEFAULT;
 
-/* Kekulize aromatic bonds using backtracking algorithm */
+/* ============== Exact Polynomial-Time Kekulization ============== */
 
-typedef struct {
-    int* arom_bond_idx;     /* Indices of aromatic bonds */
-    int num_arom_bonds;
-    bool* has_double;       /* has_double[atom] = true if atom already has a double bond */
-    bool* bond_is_double;   /* Result: which aromatic bonds become double */
-    molecule_t* mol;
-    bool debug;             /* Print debug information */
-} kekule_state_t;
+/* Localize aromatic bonds into alternating single/double bonds for 2D/3D
+ * rendering using Edmonds' blossom maximum matching (aromatic_matching).
+ * Preserves atom->aromatic, bond->aromatic, and ring->aromatic flags so
+ * downstream rendering knows which rings are aromatic. */
+static void kekulize_molecule(molecule_t* mol, bool debug) {
+    if (!mol || mol->num_atoms == 0 || mol->num_bonds == 0) return;
 
-/* Check if aromatic atom contributes lone pair instead of needing double bond */
-static bool atom_has_lone_pair_contribution(const atom_t* atom, const molecule_t* mol) {
-    if (!atom->aromatic) {
-        return false;
-    }
-
-    /* Pyrrole-type nitrogen: aromatic N that contributes lone pair */
-    if (atom->element == ELEM_N) {
-        /* Check for explicit H first */
-        if (atom->h_count > 0) return true;
-
-        /* Check what rings this N is in */
-        bool in_5_ring = false;
-
-        for (int r = 0; r < mol->num_rings; r++) {
-            const ring_t* ring = &mol->rings[r];
-            for (int i = 0; i < ring->size; i++) {
-                if (ring->atoms[i] == atom->index) {
-                    if (ring->size == 5) in_5_ring = true;
-                    break;
-                }
-            }
-        }
-
-        /* Aromatic N with 3 neighbors in a 5-membered ring:
-         * This is like pyrrole N with a substituent (e.g., N-phenyl triazole).
-         * The N contributes its lone pair to aromaticity and should NOT
-         * have a double bond (already has 3 single bonds). */
-        if (atom->num_neighbors == 3 && in_5_ring) {
-            return true;
-        }
-
-        /* For N with 2 neighbors in a 5-membered ring:
-         * In rings like imidazole/benzimidazole with 2 N's (both with 2 neighbors),
-         * exactly one contributes the lone pair. Use heuristic: if there's another
-         * N with 3 neighbors (substituted), this one doesn't contribute. Otherwise,
-         * if there are multiple N's with 2 neighbors, the highest-indexed one
-         * contributes (arbitrary but consistent choice). */
-        if (atom->num_neighbors == 2 && in_5_ring) {
-            for (int r = 0; r < mol->num_rings; r++) {
-                const ring_t* ring = &mol->rings[r];
-                if (ring->size != 5) continue;
-
-                /* Check if this atom is in this ring */
-                bool atom_in_ring = false;
-                for (int i = 0; i < ring->size; i++) {
-                    if (ring->atoms[i] == atom->index) {
-                        atom_in_ring = true;
-                        break;
-                    }
-                }
-                if (!atom_in_ring) continue;
-
-                /* Check other N's in this ring */
-                bool has_3_neighbor_n = false;
-                int max_2_neighbor_n = -1;
-                for (int i = 0; i < ring->size; i++) {
-                    const atom_t* ra = &mol->atoms[ring->atoms[i]];
-                    if (ra->element != ELEM_N) continue;
-                    if (ra->num_neighbors == 3) {
-                        has_3_neighbor_n = true;
-                    } else if (ra->num_neighbors == 2) {
-                        if (ring->atoms[i] > max_2_neighbor_n) {
-                            max_2_neighbor_n = ring->atoms[i];
-                        }
-                    }
-                }
-
-                /* If another N has 3 neighbors, it's the lone pair contributor */
-                if (has_3_neighbor_n) {
-                    return false;  /* This N participates in double bonds */
-                }
-
-                /* Among 2-neighbor N's, the highest-indexed one contributes lone pair */
-                if (atom->index == max_2_neighbor_n) {
-                    return true;  /* This N contributes lone pair */
-                }
-            }
+    bool has_arom_bond = false;
+    bool has_pi_info = false;
+    for (int b = 0; b < mol->num_bonds; b++) {
+        bond_type_t t = mol->bonds[b].type;
+        if (t == BOND_AROMATIC || t == BOND_RING_AROMATIC) {
+            has_arom_bond = true;
         }
     }
+    if (!has_arom_bond) return;
 
-    /* Furan-type oxygen: aromatic O with 2 neighbors contributes lone pair */
-    if (atom->element == ELEM_O && atom->num_neighbors == 2) {
-        return true;
-    }
-
-    /* Aromatic sulfur contributes lone pair (thiophene, sulfone, etc.)
-     * S in aromatic systems contributes via lone pair regardless of
-     * additional substituents like =O in sulfones */
-    if (atom->element == ELEM_S) {
-        return true;
-    }
-
-    return false;
-}
-
-/* Check if atom needs a double bond (aromatic atom without one yet) */
-static bool atom_needs_double(kekule_state_t* state, int atom, int up_to_bond) {
-    if (state->has_double[atom]) return false;
-
-    /* Check if atom is in aromatic system */
-    bool in_aromatic = false;
-    for (int i = 0; i < state->num_arom_bonds; i++) {
-        int b = state->arom_bond_idx[i];
-        if (state->mol->bonds[b].atom1 == atom || state->mol->bonds[b].atom2 == atom) {
-            in_aromatic = true;
+    for (int i = 0; i < mol->num_atoms; i++) {
+        if (mol->atoms[i].pi_electrons != 0) {
+            has_pi_info = true;
             break;
         }
     }
-    if (!in_aromatic) return false;
-
-    /* Check if already has double from assigned bonds */
-    for (int i = 0; i < up_to_bond; i++) {
-        if (!state->bond_is_double[i]) continue;
-        int b = state->arom_bond_idx[i];
-        if (state->mol->bonds[b].atom1 == atom || state->mol->bonds[b].atom2 == atom) {
-            return false;
+    if (!has_pi_info) {
+        if (!mol->rings_computed) {
+            molecule_find_rings(mol);
         }
+        molecule_perceive_aromaticity(mol);
     }
 
-    /* Atoms with lone pair contribution don't need a double bond */
-    atom_t* a = &state->mol->atoms[atom];
-    if (atom_has_lone_pair_contribution(a, state->mol)) {
-        return false;
-    }
+    int* mates = malloc((size_t)mol->num_atoms * sizeof(int));
+    if (!mates) return;
+    for (int i = 0; i < mol->num_atoms; i++) mates[i] = -1;
 
-    return true;
-}
-
-/* Recursive backtracking to find valid Kekule structure */
-static bool kekule_solve(kekule_state_t* state, int bond_idx) {
-    if (bond_idx >= state->num_arom_bonds) {
-        /* Check all aromatic atoms are satisfied */
-        for (int i = 0; i < state->mol->num_atoms; i++) {
-            if (atom_needs_double(state, i, state->num_arom_bonds)) {
-                return false;
+    cchem_status_t status = aromatic_matching(mol, NULL, mates);
+    if (status == CCHEM_OK) {
+        for (int b = 0; b < mol->num_bonds; b++) {
+            bond_t* bond = &mol->bonds[b];
+            if (bond->type != BOND_AROMATIC && bond->type != BOND_RING_AROMATIC) continue;
+            bool is_dbl = (mates[bond->atom1] == bond->atom2);
+            bond->type = is_dbl ? BOND_DOUBLE : BOND_SINGLE;
+            if (debug && is_dbl) {
+                fprintf(stderr, "DEBUG kekule: bond %d (%d-%d) assigned DOUBLE\n",
+                        b, bond->atom1, bond->atom2);
             }
         }
-        /* Also verify no atom has more than one double (from aromatic bonds) */
-        for (int a = 0; a < state->mol->num_atoms; a++) {
-            int count = 0;
-            for (int i = 0; i < state->num_arom_bonds; i++) {
-                if (!state->bond_is_double[i]) continue;
-                int bi = state->arom_bond_idx[i];
-                if (state->mol->bonds[bi].atom1 == a || state->mol->bonds[bi].atom2 == a) {
-                    count++;
-                }
-            }
-            if (count > 1) {
-                return false;  /* Invalid: atom has multiple aromatic doubles */
-            }
+        if (debug) {
+            fprintf(stderr, "DEBUG kekule: blossom matching returned SUCCESS\n");
         }
-        return true;
-    }
-
-    int b = state->arom_bond_idx[bond_idx];
-    int a1 = state->mol->bonds[b].atom1;
-    int a2 = state->mol->bonds[b].atom2;
-
-    /* If this bond was pre-assigned by constraint propagation, skip it */
-    if (state->bond_is_double[bond_idx]) {
-        return kekule_solve(state, bond_idx + 1);
-    }
-
-    /* Check if either atom already has a double bond (from explicit DOUBLE or assigned) */
-    bool a1_has_double = state->has_double[a1];
-    bool a2_has_double = state->has_double[a2];
-
-    /* Also check bonds we've assigned in this recursion */
-    for (int i = 0; i < bond_idx; i++) {
-        if (!state->bond_is_double[i]) continue;
-        int bi = state->arom_bond_idx[i];
-        if (state->mol->bonds[bi].atom1 == a1 || state->mol->bonds[bi].atom2 == a1) a1_has_double = true;
-        if (state->mol->bonds[bi].atom1 == a2 || state->mol->bonds[bi].atom2 == a2) a2_has_double = true;
-    }
-
-    /* Check if either atom contributes lone pair (cannot accept double bond) */
-    bool a1_lone_pair = atom_has_lone_pair_contribution(&state->mol->atoms[a1], state->mol);
-    bool a2_lone_pair = atom_has_lone_pair_contribution(&state->mol->atoms[a2], state->mol);
-
-    /* Treat lone pair as having a double (satisfied, can't take another) */
-    if (a1_lone_pair) a1_has_double = true;
-    if (a2_lone_pair) a2_has_double = true;
-
-    if (state->debug && bond_idx < 3) {
-        fprintf(stderr, "DEBUG kekule[%d]: bond %d-%d, a1_has_dbl=%d, a2_has_dbl=%d, a1_lp=%d, a2_lp=%d\n",
-                bond_idx, a1, a2, a1_has_double, a2_has_double, a1_lone_pair, a2_lone_pair);
-    }
-
-    /* If both atoms already have doubles, this must be single */
-    if (a1_has_double && a2_has_double) {
-        state->bond_is_double[bond_idx] = false;
-        return kekule_solve(state, bond_idx + 1);
-    }
-
-    /* If one atom already has a double, this must be single
-     * (to avoid giving that atom multiple doubles) */
-    if (a1_has_double || a2_has_double) {
-        state->bond_is_double[bond_idx] = false;
-        return kekule_solve(state, bond_idx + 1);
-    }
-
-    /* Neither atom has a double yet - try both options */
-    /* Try double first, then single */
-    state->bond_is_double[bond_idx] = true;
-    if (kekule_solve(state, bond_idx + 1)) {
-        return true;
-    }
-
-    state->bond_is_double[bond_idx] = false;
-    return kekule_solve(state, bond_idx + 1);
-}
-
-static void kekulize_molecule(molecule_t* mol, bool debug) {
-    /* Collect aromatic bonds and atoms */
-    kekule_state_t state;
-    state.mol = mol;
-    state.debug = debug;
-    state.arom_bond_idx = malloc(mol->num_bonds * sizeof(int));
-    state.num_arom_bonds = 0;
-
-    /* Track which atoms are in aromatic system */
-    bool* in_aromatic = calloc(mol->num_atoms, sizeof(bool));
-
-    for (int b = 0; b < mol->num_bonds; b++) {
-        if (mol->bonds[b].type == BOND_AROMATIC) {
-            state.arom_bond_idx[state.num_arom_bonds++] = b;
-            in_aromatic[mol->bonds[b].atom1] = true;
-            in_aromatic[mol->bonds[b].atom2] = true;
-        }
-    }
-
-    if (state.num_arom_bonds == 0) {
-        free(state.arom_bond_idx);
-        free(in_aromatic);
+        free(mates);
         return;
     }
 
-    /* Mark atoms that already have double bonds (from explicit BOND_DOUBLE) */
-    state.has_double = calloc(mol->num_atoms, sizeof(bool));
-    for (int b = 0; b < mol->num_bonds; b++) {
-        if (mol->bonds[b].type == BOND_DOUBLE) {
-            int a1 = mol->bonds[b].atom1;
-            int a2 = mol->bonds[b].atom2;
-            /* Mark BOTH atoms as having their double bond need satisfied */
-            state.has_double[a1] = true;
-            state.has_double[a2] = true;
-        }
-    }
-
-    free(in_aromatic);
-
-    /* Initialize bond assignment */
-    state.bond_is_double = calloc(state.num_arom_bonds, sizeof(bool));
-
-    /* Solve using backtracking - constraint propagation is built into the solver */
-    bool success = kekule_solve(&state, 0);
-
-    if (state.debug) {
-        fprintf(stderr, "DEBUG kekule: solve returned %s\n", success ? "SUCCESS" : "FAILED");
-    }
-    if (success) {
-        /* Apply the solution */
-        for (int i = 0; i < state.num_arom_bonds; i++) {
-            int b = state.arom_bond_idx[i];
-            mol->bonds[b].type = state.bond_is_double[i] ? BOND_DOUBLE : BOND_SINGLE;
-            if (state.debug && state.bond_is_double[i]) {
-                fprintf(stderr, "DEBUG kekule: bond %d (%d-%d) assigned DOUBLE\n",
-                        b, mol->bonds[b].atom1, mol->bonds[b].atom2);
+    /* Graceful fallback for non-kekulizable aromatic radicals / exotic species:
+     * greedy maximal matching over aromatic atoms needing a pi bond. */
+    bool* used = calloc((size_t)mol->num_atoms, sizeof(bool));
+    if (used) {
+        for (int b = 0; b < mol->num_bonds; b++) {
+            if (mol->bonds[b].type == BOND_DOUBLE || mol->bonds[b].type == BOND_TRIPLE) {
+                used[mol->bonds[b].atom1] = true;
+                used[mol->bonds[b].atom2] = true;
             }
         }
-    } else {
-        /* Failed to find valid Kekule structure - convert all aromatic to single */
-        for (int i = 0; i < state.num_arom_bonds; i++) {
-            int b = state.arom_bond_idx[i];
-            mol->bonds[b].type = BOND_SINGLE;
+        for (int i = 0; i < mol->num_atoms; i++) {
+            if (mol->atoms[i].pi_electrons != 1) {
+                used[i] = true;
+            }
+        }
+        for (int b = 0; b < mol->num_bonds; b++) {
+            bond_t* bond = &mol->bonds[b];
+            if (bond->type != BOND_AROMATIC && bond->type != BOND_RING_AROMATIC) continue;
+            if (!used[bond->atom1] && !used[bond->atom2]) {
+                bond->type = BOND_DOUBLE;
+                used[bond->atom1] = true;
+                used[bond->atom2] = true;
+            } else {
+                bond->type = BOND_SINGLE;
+            }
+        }
+        free(used);
+    }
+
+    if (debug) {
+        fprintf(stderr, "DEBUG kekule: used greedy fallback for non-kekulizable aromatic system\n");
+    }
+    free(mates);
+}
+
+/* ============== Exact Tetrahedral Stereochemistry (2D Wedge/Dash) ============== */
+
+/* Compute signed tetrahedral volume V = ((v2 - v1) x (v3 - v1)) . (v0 - v1)
+ * in right-handed viewer coordinates:
+ *   X = +(x_screen - x_center)   (right)
+ *   Y = -(y_screen - y_center)   (up on screen, since Cairo +y points down)
+ *   Z = +z                       (out of page toward viewer = solid wedge)
+ *
+ * By the Daylight SMILES convention:
+ *   @  (CHIRALITY_CW / CHIRALITY_TH1): (v1, v2, v3) are CCW viewed from v0 -> V > 0
+ *   @@ (CHIRALITY_CCW / CHIRALITY_TH2): (v1, v2, v3) are CW viewed from v0  -> V < 0
+ *
+ * Implicit H (atom index -1) is placed at (0, 0, 0) (exact RDKit/IUPAC 2D parity
+ * convention when a single explicit neighbor is wedged/dashed). */
+static double eval_tetrahedral_volume(const mol_coords_t* coords, int center,
+                                      const int input[4],
+                                      int stereo_nb1, double z1,
+                                      int stereo_nb2, double z2) {
+    double vx[4], vy[4], vz[4];
+    double cx = coords->coords_2d[center].x;
+    double cy = coords->coords_2d[center].y;
+
+    for (int k = 0; k < 4; k++) {
+        int nb = input[k];
+        if (nb < 0) {
+            vx[k] = 0.0;
+            vy[k] = 0.0;
+            vz[k] = 0.0;
+        } else {
+            double dx = coords->coords_2d[nb].x - cx;
+            double dy = -(coords->coords_2d[nb].y - cy); /* Flip Y for right-handed screen frame */
+            double len = hypot(dx, dy);
+            if (len > 1e-9) {
+                dx /= len;
+                dy /= len;
+            }
+            vx[k] = dx;
+            vy[k] = dy;
+            if (nb == stereo_nb1) {
+                vz[k] = z1;
+            } else if (nb == stereo_nb2) {
+                vz[k] = z2;
+            } else {
+                vz[k] = 0.0;
+            }
         }
     }
 
-    free(state.bond_is_double);
-    free(state.has_double);
-    free(state.arom_bond_idx);
+    double ux = vx[2] - vx[1], uy = vy[2] - vy[1], uz = vz[2] - vz[1];
+    double wx = vx[3] - vx[1], wy = vy[3] - vy[1], wz = vz[3] - vz[1];
+    double tx = vx[0] - vx[1], ty = vy[0] - vy[1], tz = vz[0] - vz[1];
+
+    double crx = uy * wz - uz * wy;
+    double cry = uz * wx - ux * wz;
+    double crz = ux * wy - uy * wx;
+
+    return crx * tx + cry * ty + crz * tz;
 }
 
-/* Generate wedge bonds for tetrahedral chiral centers based on 2D coordinates */
-static void assign_stereo_bonds(molecule_t* mol, const mol_coords_t* coords) {
+static bool is_tetrahedral_chirality(chirality_t c) {
+    return c == CHIRALITY_CW || c == CHIRALITY_CCW ||
+           c == CHIRALITY_TH1 || c == CHIRALITY_TH2;
+}
+
+/* Materialize explicit hydrogens on chiral ring-junction / bridgehead carbons
+ * (atoms with 1 implicit H whose 3 explicit bonds are all in rings, e.g.,
+ * morphine, taxol, steroids) so the wedge/dash sits cleanly on C-H like RDKit/IUPAC. */
+static void add_chiral_bridgehead_hydrogens(molecule_t* mol) {
+    if (!mol) return;
+    bool saved_rings_computed = mol->rings_computed;
+    int orig_n = mol->num_atoms;
+
+    for (int i = 0; i < orig_n; i++) {
+        const atom_t* a = &mol->atoms[i];
+        if (!is_tetrahedral_chirality(a->chirality)) continue;
+        if (a->implicit_h_count != 1 || a->num_neighbors != 3) continue;
+        if (a->num_stereo_neighbors != 3) continue;
+
+        bool all_in_ring = true;
+        for (int j = 0; j < 3; j++) {
+            int bidx = a->neighbor_bonds[j];
+            if (bidx < 0 || !mol->bonds[bidx].in_ring) {
+                all_in_ring = false;
+                break;
+            }
+        }
+        if (!all_in_ring) continue;
+
+        int hpos = a->stereo_has_previous ? 1 : 0;
+        int h_idx = molecule_add_atom(mol, ELEM_H);
+        if (h_idx < 0) break;
+        if (molecule_add_bond(mol, i, h_idx, BOND_SINGLE) < 0) break;
+
+        /* Re-fetch pointer after possible realloc in molecule_add_atom */
+        atom_t* center = &mol->atoms[i];
+        center->implicit_h_count = 0;
+        if (center->h_count > 0) center->h_count = 0;
+
+        for (int k = center->num_stereo_neighbors; k > hpos; k--) {
+            center->stereo_neighbors[k] = center->stereo_neighbors[k - 1];
+        }
+        center->stereo_neighbors[hpos] = h_idx;
+        center->num_stereo_neighbors++;
+
+        mol->atoms[h_idx].implicit_h_count = 0;
+        mol->atoms[h_idx].h_count = 0;
+    }
+
+    /* Adding terminal degree-1 H atoms does not alter any ring topology */
+    mol->rings_computed = saved_rings_computed;
+}
+
+/* Generate chemically exact wedge/dash bonds for tetrahedral chiral centers
+ * based on the placed 2D coordinates and SMILES neighbor ordering. */
+void layout_assign_stereo_bonds(molecule_t* mol, const mol_coords_t* coords) {
     if (!mol || !coords || !coords->has_2d) return;
 
+    /* Clear E/Z slash markings before assigning tetrahedral wedge/dash bonds
+     * so E/Z bonds adjacent to chiral centers are never misdrawn as wedges. */
+    for (int b = 0; b < mol->num_bonds; b++) {
+        mol->bonds[b].stereo_type = BOND_NONE;
+        mol->bonds[b].stereo_atom = -1;
+    }
+
     for (int i = 0; i < mol->num_atoms; i++) {
-        atom_t* atom = &mol->atoms[i];
-        if (atom->chirality == CHIRALITY_NONE) continue;
+        const atom_t* atom = &mol->atoms[i];
+        if (!is_tetrahedral_chirality(atom->chirality)) continue;
 
-        /* Need at least 3 neighbors for tetrahedral chirality
-         * (4th could be implicit H) */
-        if (atom->num_neighbors < 3) continue;
+        /* Tetrahedral center needs 4 ligands (3 explicit + 1 implicit H, or 4 explicit) */
+        if (atom->num_neighbors < 3 || atom->num_neighbors > 4) continue;
+        if (atom->implicit_h_count > 1) continue;
+        if (atom->num_neighbors + atom->implicit_h_count != 4) continue;
 
-        point2d_t center_pos = coords->coords_2d[i];
-
-        /* Calculate average position of all neighbors (for determining "outward") */
-        point2d_t avg_neighbor = {0, 0};
-        for (int j = 0; j < atom->num_neighbors; j++) {
-            int nb = atom->neighbors[j];
-            avg_neighbor.x += coords->coords_2d[nb].x;
-            avg_neighbor.y += coords->coords_2d[nb].y;
+        /* Reconstruct exact SMILES input neighbor order (matching stereo.c) */
+        int input[4];
+        if (atom->num_stereo_neighbors + atom->implicit_h_count == 4) {
+            int hpos = atom->stereo_has_previous ? 1 : 0;
+            for (int j = 0, k = 0; j < 4; j++) {
+                input[j] = (atom->implicit_h_count == 1 && j == hpos)
+                               ? -1
+                               : atom->stereo_neighbors[k++];
+            }
+        } else {
+            int k = 0;
+            if (atom->implicit_h_count == 1) input[k++] = -1;
+            for (int j = 0; j < atom->num_neighbors && k < 4; j++) {
+                input[k++] = atom->neighbors[j];
+            }
+            if (k != 4) continue;
         }
-        avg_neighbor.x /= atom->num_neighbors;
-        avg_neighbor.y /= atom->num_neighbors;
 
-        /* Score all bonds and find best two for wedge/dash */
-        typedef struct {
-            int bond_idx;
-            int neighbor;
-            double score;
-        } bond_score_t;
+        /* Desired signed volume sign:
+         * CHIRALITY_CW / TH1 (@)  -> CCW viewed from input[0] -> V > 0
+         * CHIRALITY_CCW / TH2 (@@) -> CW viewed from input[0] -> V < 0 */
+        double want_sign = (atom->chirality == CHIRALITY_CW ||
+                            atom->chirality == CHIRALITY_TH1) ? 1.0 : -1.0;
 
-        bond_score_t candidates[MAX_NEIGHBORS];
-        int num_candidates = 0;
+        /* Score candidate single bonds to receive a wedge or dash */
+        int best_bond = -1;
+        double best_score = -1e18;
+        double best_vol_pos = 0.0;
 
         for (int j = 0; j < atom->num_neighbors; j++) {
             int nb = atom->neighbors[j];
             int bond_idx = atom->neighbor_bonds[j];
             if (bond_idx < 0) continue;
 
-            bond_t* bond = &mol->bonds[bond_idx];
-
-            /* Skip if bond already has stereo marking */
+            const bond_t* bond = &mol->bonds[bond_idx];
             if (bond->stereo_type != BOND_NONE) continue;
-
-            /* Skip double/triple bonds */
             if (bond->type == BOND_DOUBLE || bond->type == BOND_TRIPLE) continue;
 
+            /* Evaluate signed volume with this bond wedged (+1) */
+            double vol_pos = eval_tetrahedral_volume(coords, i, input, nb, 1.0, -2, 0.0);
+            double abs_vol = fabs(vol_pos);
+
+            /* Reject nearly collinear / degenerate choices if non-degenerate ones exist */
             double score = 0.0;
+            if (abs_vol < 0.05) {
+                score -= 1000.0;
+            } else {
+                score += fmin(abs_vol, 1.5) * 40.0;
+            }
 
-            /* Prefer non-ring bonds (more visible) */
-            if (!bond->in_ring) score += 100.0;
+            /* Prefer acyclic single bonds (IUPAC standard) */
+            if (!bond->in_ring) score += 200.0;
 
-            /* Prefer bonds pointing away from molecule center */
-            point2d_t nb_pos = coords->coords_2d[nb];
-            point2d_t to_nb = {nb_pos.x - center_pos.x, nb_pos.y - center_pos.y};
-            point2d_t to_avg = {avg_neighbor.x - center_pos.x, avg_neighbor.y - center_pos.y};
+            /* Prefer explicit H or terminal substituent (cleanest visual indicator) */
+            const atom_t* nb_atom = &mol->atoms[nb];
+            if (nb_atom->element == ELEM_H) score += 80.0;
+            else if (nb_atom->num_neighbors == 1) score += 40.0;
 
-            /* Dot product: positive if pointing same direction as average */
-            double dot = to_nb.x * to_avg.x + to_nb.y * to_avg.y;
-            score -= dot;  /* Prefer opposite direction (outward) */
+            /* Avoid putting wedge/dash on a bond connected to another stereocenter */
+            if (!is_tetrahedral_chirality(nb_atom->chirality)) score += 30.0;
 
-            /* Prefer bonds to carbon (methyl groups are common stereo indicators) */
-            if (mol->atoms[nb].element == ELEM_C) score += 10.0;
-
-            candidates[num_candidates].bond_idx = bond_idx;
-            candidates[num_candidates].neighbor = nb;
-            candidates[num_candidates].score = score;
-            num_candidates++;
-        }
-
-        /* Sort candidates by score (descending) - simple bubble sort for small array */
-        for (int a = 0; a < num_candidates - 1; a++) {
-            for (int b = a + 1; b < num_candidates; b++) {
-                if (candidates[b].score > candidates[a].score) {
-                    bond_score_t tmp = candidates[a];
-                    candidates[a] = candidates[b];
-                    candidates[b] = tmp;
-                }
+            if (score > best_score) {
+                best_score = score;
+                best_bond = bond_idx;
+                best_vol_pos = vol_pos;
             }
         }
 
-        /* Assign wedge (up) to best bond, dash (down) to second best
-         * This shows both "front" and "back" substituents */
-        if (num_candidates >= 1) {
-            bond_t* bond1 = &mol->bonds[candidates[0].bond_idx];
-            /* CW (@) = first substituent goes up (solid wedge)
-             * CCW (@@) = first substituent goes down (dashed wedge) */
-            bool first_is_up = (atom->chirality == CHIRALITY_CW);
-            bond1->stereo_type = first_is_up ? BOND_UP : BOND_DOWN;
-            bond1->stereo_atom = candidates[0].neighbor;
+        if (best_bond >= 0 && fabs(best_vol_pos) >= 1e-6) {
+            /* If wedging (+1) gives the required sign, use solid wedge (BOND_UP);
+             * otherwise use dashed wedge (BOND_DOWN).
+             * Narrow tip is ALWAYS at the stereocenter (stereo_atom = i). */
+            bool use_wedge = (best_vol_pos * want_sign > 0.0);
+            mol->bonds[best_bond].stereo_type = use_wedge ? BOND_UP : BOND_DOWN;
+            mol->bonds[best_bond].stereo_atom = i;
+            continue;
         }
 
-        if (num_candidates >= 2) {
-            bond_t* bond2 = &mol->bonds[candidates[1].bond_idx];
-            /* Second bond gets opposite stereo */
-            bool first_is_up = (atom->chirality == CHIRALITY_CW);
-            bond2->stereo_type = first_is_up ? BOND_DOWN : BOND_UP;
-            bond2->stereo_atom = candidates[1].neighbor;
+        /* Fallback for 4-explicit-neighbor centers where every single bond was
+         * degenerate alone: try a wedge+dash pair on two acyclic/candidate bonds */
+        if (atom->num_neighbors == 4) {
+            int pair_b1 = -1, pair_b2 = -1;
+            double pair_best_vol = 0.0;
+            for (int a = 0; a < atom->num_neighbors; a++) {
+                int b1 = atom->neighbor_bonds[a];
+                if (b1 < 0 || mol->bonds[b1].stereo_type != BOND_NONE ||
+                    mol->bonds[b1].type != BOND_SINGLE) continue;
+                for (int b = a + 1; b < atom->num_neighbors; b++) {
+                    int b2 = atom->neighbor_bonds[b];
+                    if (b2 < 0 || mol->bonds[b2].stereo_type != BOND_NONE ||
+                        mol->bonds[b2].type != BOND_SINGLE) continue;
+                    double v = eval_tetrahedral_volume(coords, i, input,
+                                                       atom->neighbors[a], 1.0,
+                                                       atom->neighbors[b], -1.0);
+                    if (fabs(v) > fabs(pair_best_vol)) {
+                        pair_best_vol = v;
+                        pair_b1 = b1;
+                        pair_b2 = b2;
+                    }
+                }
+            }
+            if (pair_b1 >= 0 && pair_b2 >= 0 && fabs(pair_best_vol) > 1e-6) {
+                bool first_wedge = (pair_best_vol * want_sign > 0.0);
+                mol->bonds[pair_b1].stereo_type = first_wedge ? BOND_UP : BOND_DOWN;
+                mol->bonds[pair_b1].stereo_atom = i;
+                mol->bonds[pair_b2].stereo_type = first_wedge ? BOND_DOWN : BOND_UP;
+                mol->bonds[pair_b2].stereo_atom = i;
+            }
         }
     }
 }
 
-cchem_status_t depict_molecule(const molecule_t* mol, const char* filename,
-                               const depictor_options_t* options) {
+/* ============== Unified Depiction Pipeline ============== */
+
+static cchem_status_t depict_molecule_internal(const molecule_t* mol,
+                                               const char* filename,
+                                               const depictor_options_t* options,
+                                               depict_info_t* info) {
     if (!mol || !filename) return CCHEM_ERROR_INVALID_INPUT;
 
     depictor_options_t opts = options ? *options : DEFAULT_OPTIONS;
 
-    /* Clone molecule for kekulization */
+    /* Auto-detect format from filename extension when caller left default PNG format
+     * or passed NULL options (so depict_smiles(..., "out.svg", NULL, ...) works out of the box). */
+    const char* ext = strrchr(filename, '.');
+    if (ext && (!options || opts.format == IMG_FORMAT_PNG)) {
+        if (strcasecmp(ext, ".svg") == 0) {
+            opts.format = IMG_FORMAT_SVG;
+        } else if (strcasecmp(ext, ".jpg") == 0 || strcasecmp(ext, ".jpeg") == 0) {
+            opts.format = IMG_FORMAT_JPEG;
+        }
+    }
+
+    if (opts.transparent_background && opts.format == IMG_FORMAT_JPEG) {
+        return CCHEM_ERROR_INVALID_INPUT;
+    }
+
     molecule_t* work_mol = molecule_clone(mol);
     if (!work_mol) return CCHEM_ERROR_MEMORY;
 
-    /* Ensure rings are computed */
     if (!work_mol->rings_computed) {
         molecule_find_rings(work_mol);
         molecule_perceive_aromaticity(work_mol);
     }
 
-    /* Kekulize if not drawing aromatic circles */
-    if (!opts.draw_aromatic_circles) {
-        kekulize_molecule(work_mol, opts.debug);
+    if (info) {
+        info->num_atoms = work_mol->num_atoms;
+        info->num_bonds = work_mol->num_bonds;
+        info->num_rings = work_mol->num_rings;
     }
 
-    /* Generate coordinates */
+    /* Generate coordinates BEFORE kekulizing so:
+     * - 3D MMFF94 sees true delocalized BOND_AROMATIC bonds
+     * - 2D layout sees original E/Z stereo_type markers */
     mol_coords_t* coords = NULL;
 
     if (opts.mode == DEPICT_MODE_3D) {
         coords3d_options_t c3d_opts = COORDS3D_OPTIONS_DEFAULT;
         c3d_opts.max_iterations = opts.max_iterations;
-        coords = coords3d_generate(work_mol, &c3d_opts);
+
+        if (info) {
+            coords = coords3d_generate_with_energy(work_mol, &c3d_opts,
+                                                   &info->energy_initial,
+                                                   &info->energy_final);
+        } else {
+            coords = coords3d_generate(work_mol, &c3d_opts);
+        }
 
         if (coords && coords->has_3d) {
-            /* Project 3D to 2D (simple orthographic projection) */
             coords->has_2d = true;
             for (int i = 0; i < coords->num_atoms; i++) {
                 coords->coords_2d[i].x = coords->coords_3d[i].x;
@@ -447,6 +415,9 @@ cchem_status_t depict_molecule(const molecule_t* mol, const char* filename,
             }
         }
     } else {
+        /* Add explicit H on chiral ring-junction/bridgehead atoms for textbook 2D wedges */
+        add_chiral_bridgehead_hydrogens(work_mol);
+
         coords2d_options_t c2d_opts = COORDS2D_OPTIONS_DEFAULT;
         c2d_opts.bond_length = opts.bond_length / 25.0;
         c2d_opts.debug = opts.debug;
@@ -458,14 +429,35 @@ cchem_status_t depict_molecule(const molecule_t* mol, const char* filename,
         return CCHEM_ERROR_MEMORY;
     }
 
-    /* Assign wedge bonds for chiral centers */
-    assign_stereo_bonds(work_mol, coords);
+    /* Kekulize aromatic bonds for display unless aromatic circles are requested */
+    if (!opts.draw_aromatic_circles) {
+        kekulize_molecule(work_mol, opts.debug);
+    }
+
+    /* Assign tetrahedral wedge/dash bonds in 2D wireframe/stick modes */
+    if (opts.mode == DEPICT_MODE_2D) {
+        layout_assign_stereo_bonds(work_mol, coords);
+    } else {
+        for (int b = 0; b < work_mol->num_bonds; b++) {
+            work_mol->bonds[b].stereo_type = BOND_NONE;
+            work_mol->bonds[b].stereo_atom = -1;
+        }
+    }
+
+    /* Effective margin based on render style */
+    int effective_margin = opts.margin;
+    if (opts.render_style == RENDER_STYLE_SPACEFILL ||
+        opts.render_style == RENDER_STYLE_SURFACE) {
+        effective_margin = opts.margin + opts.width / 6;
+    } else if (opts.render_style == RENDER_STYLE_BALLS_AND_STICKS) {
+        effective_margin = opts.margin + opts.width / 12;
+    }
 
     /* Apply scale factor for higher resolution output */
     double scale = (opts.scale_factor > 0.0) ? opts.scale_factor : 1.0;
     int scaled_width = (int)(opts.width * scale);
     int scaled_height = (int)(opts.height * scale);
-    int scaled_margin = (int)(opts.margin * scale);
+    int scaled_margin = (int)(effective_margin * scale);
 
     /* Scale coordinates to fit image */
     coords2d_scale_to_fit(coords, scaled_width, scaled_height, scaled_margin);
@@ -476,16 +468,16 @@ cchem_status_t depict_molecule(const molecule_t* mol, const char* filename,
     scaled_opts.font_scale *= scale;
     scaled_opts.bond_length *= scale;
 
-    /* Render - use appropriate context for format */
+    /* Create render context */
     render_context_t* ctx = NULL;
     if (opts.format == IMG_FORMAT_SVG) {
         ctx = render_context_create_ex(scaled_width, scaled_height, opts.background,
-                                        IMG_FORMAT_SVG, filename,
-                                        opts.transparent_background);
+                                       IMG_FORMAT_SVG, filename,
+                                       opts.transparent_background);
     } else {
         ctx = render_context_create_ex(scaled_width, scaled_height, opts.background,
-                                        IMG_FORMAT_PNG, NULL,
-                                        opts.transparent_background);
+                                       IMG_FORMAT_PNG, NULL,
+                                       opts.transparent_background);
     }
 
     if (!ctx) {
@@ -513,6 +505,11 @@ cchem_status_t depict_molecule(const molecule_t* mol, const char* filename,
     return status;
 }
 
+cchem_status_t depict_molecule(const molecule_t* mol, const char* filename,
+                               const depictor_options_t* options) {
+    return depict_molecule_internal(mol, filename, options, NULL);
+}
+
 cchem_status_t depict_smiles(const char* smiles, const char* filename,
                              const depictor_options_t* options,
                              char* error_buf, size_t error_buf_size) {
@@ -531,7 +528,6 @@ cchem_status_t depict_smiles_verbose(const char* smiles, const char* filename,
         return CCHEM_ERROR_PARSE;
     }
 
-    /* Store canonical SMILES in info if requested */
     if (info) {
         strncpy(info->canonical_smiles, canonical, sizeof(info->canonical_smiles) - 1);
         info->canonical_smiles[sizeof(info->canonical_smiles) - 1] = '\0';
@@ -550,135 +546,7 @@ cchem_status_t depict_smiles_verbose(const char* smiles, const char* filename,
     molecule_find_rings(mol);
     molecule_perceive_aromaticity(mol);
 
-    /* Store molecule info */
-    if (info) {
-        info->num_atoms = mol->num_atoms;
-        info->num_bonds = mol->num_bonds;
-        info->num_rings = mol->num_rings;
-    }
-
-    /* Depict with energy reporting for 3D mode */
-    depictor_options_t opts = options ? *options : DEFAULT_OPTIONS;
-
-    /* Clone molecule for kekulization */
-    molecule_t* work_mol = molecule_clone(mol);
-    if (!work_mol) {
-        molecule_free(mol);
-        return CCHEM_ERROR_MEMORY;
-    }
-
-    /* Ensure rings are computed */
-    if (!work_mol->rings_computed) {
-        molecule_find_rings(work_mol);
-        molecule_perceive_aromaticity(work_mol);
-    }
-
-    /* Kekulize if not drawing aromatic circles */
-    if (!opts.draw_aromatic_circles) {
-        kekulize_molecule(work_mol, opts.debug);
-    }
-
-    /* Generate coordinates */
-    mol_coords_t* coords = NULL;
-
-    if (opts.mode == DEPICT_MODE_3D) {
-        coords3d_options_t c3d_opts = COORDS3D_OPTIONS_DEFAULT;
-        c3d_opts.max_iterations = opts.max_iterations;
-
-        if (info) {
-            coords = coords3d_generate_with_energy(work_mol, &c3d_opts,
-                                                   &info->energy_initial,
-                                                   &info->energy_final);
-        } else {
-            coords = coords3d_generate(work_mol, &c3d_opts);
-        }
-
-        if (coords && coords->has_3d) {
-            coords->has_2d = true;
-            for (int i = 0; i < coords->num_atoms; i++) {
-                coords->coords_2d[i].x = coords->coords_3d[i].x;
-                coords->coords_2d[i].y = coords->coords_3d[i].y;
-            }
-        }
-    } else {
-        coords2d_options_t c2d_opts = COORDS2D_OPTIONS_DEFAULT;
-        c2d_opts.bond_length = opts.bond_length / 25.0;
-        c2d_opts.debug = opts.debug;
-        coords = coords2d_generate(work_mol, &c2d_opts);
-    }
-
-    if (!coords) {
-        molecule_free(work_mol);
-        molecule_free(mol);
-        return CCHEM_ERROR_MEMORY;
-    }
-
-    /* Assign wedge bonds for chiral centers */
-    assign_stereo_bonds(work_mol, coords);
-
-    /* Calculate effective margin based on render style */
-    int effective_margin = opts.margin;
-    if (opts.render_style == RENDER_STYLE_SPACEFILL) {
-        /* Spacefill needs much larger margin for VDW spheres */
-        effective_margin = opts.margin + opts.width / 6;
-    } else if (opts.render_style == RENDER_STYLE_BALLS_AND_STICKS) {
-        /* Balls-and-sticks needs moderate extra margin */
-        effective_margin = opts.margin + opts.width / 12;
-    } else if (opts.render_style == RENDER_STYLE_SURFACE) {
-        /* Surface also uses VDW radii */
-        effective_margin = opts.margin + opts.width / 6;
-    }
-
-    /* Apply scale factor for higher resolution output */
-    double scale = (opts.scale_factor > 0.0) ? opts.scale_factor : 1.0;
-    int scaled_width = (int)(opts.width * scale);
-    int scaled_height = (int)(opts.height * scale);
-    int scaled_margin = (int)(effective_margin * scale);
-
-    /* Scale coordinates to fit image */
-    coords2d_scale_to_fit(coords, scaled_width, scaled_height, scaled_margin);
-
-    /* Create scaled options for rendering */
-    depictor_options_t scaled_opts = opts;
-    scaled_opts.bond_width *= scale;
-    scaled_opts.font_scale *= scale;
-    scaled_opts.bond_length *= scale;
-
-    /* Render - use appropriate context for format */
-    render_context_t* ctx = NULL;
-    if (opts.format == IMG_FORMAT_SVG) {
-        ctx = render_context_create_ex(scaled_width, scaled_height, opts.background,
-                                        IMG_FORMAT_SVG, filename,
-                                        opts.transparent_background);
-    } else {
-        ctx = render_context_create_ex(scaled_width, scaled_height, opts.background,
-                                        IMG_FORMAT_PNG, NULL,
-                                        opts.transparent_background);
-    }
-
-    if (!ctx) {
-        mol_coords_free(coords);
-        molecule_free(work_mol);
-        molecule_free(mol);
-        return CCHEM_ERROR_MEMORY;
-    }
-
-    cchem_status_t status = render_molecule(ctx, work_mol, coords, &scaled_opts);
-
-    if (status == CCHEM_OK) {
-        if (opts.format == IMG_FORMAT_SVG) {
-            status = render_save_svg(ctx, filename);
-        } else if (opts.format == IMG_FORMAT_PNG) {
-            status = render_save_png(ctx, filename);
-        } else {
-            status = render_save_jpeg(ctx, filename, opts.jpeg_quality);
-        }
-    }
-
-    render_context_free(ctx);
-    mol_coords_free(coords);
-    molecule_free(work_mol);
+    cchem_status_t status = depict_molecule_internal(mol, filename, options, info);
     molecule_free(mol);
-
     return status;
 }

@@ -107,4 +107,14 @@ bool template_build_atom_mapping(const layout_context_t* ctx,
                                  const ring_template_t* templ,
                                  int* mapping);
 
+/**
+ * Try exact graph-isomorphism match against curated bridged cage templates
+ * (adamantane, norbornane, bicyclo[2.2.2]octane, cubane, tropane).
+ * Writes centered coordinates scaled to ctx->bond_length into out_x/out_y.
+ * @return true if an exact bridged template matched
+ */
+bool template_solve_bridged_system(const layout_context_t* ctx,
+                                   const ring_system_t* system,
+                                   double* out_x, double* out_y);
+
 #endif /* CCHEM_DEPICTOR_TEMPLATES_H */

@@ -5,17 +5,10 @@ Tests for pycchem Python bindings
 import pytest
 
 
-def test_import():
-    """Test that pycchem can be imported."""
-    import pycchem
-    assert pycchem.__version__ == "1.0.0"
-
-
 def test_version():
-    """Test version function."""
+    from importlib.metadata import version
     import pycchem
-    version = pycchem.version()
-    assert version == "1.0.0"
+    assert pycchem.__version__ == pycchem.version() == version("pycchem")
 
 
 def test_canonicalize_simple():
@@ -50,6 +43,27 @@ def test_canonicalize_stereo():
     e_isomer = pycchem.canonicalize("C/C=C/C")
     z_isomer = pycchem.canonicalize("C/C=C\\C")
     assert e_isomer != z_isomer
+    assert pycchem.canonicalize_batch([e_isomer, z_isomer], isomeric=False) == ["CC=CC"] * 2
+
+
+def test_smiles_file_cli(capsys, tmp_path):
+    import pycchem
+    from pycchem.cli import main
+
+    source = tmp_path / "input.smi"
+    source.write_text("C/C=C\\C\nC\0O\n# comment\nOCC\n", encoding="utf-8-sig")
+    assert main(["canonicalize", "-f", str(source), "--no-stereo", "-v"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == ["CC=CC", "CCO"]
+    assert "NUL" in captured.err
+    assert main(["validate", "-f", str(source), "-v"]) == 1
+    assert capsys.readouterr().out.splitlines() == ["C/C=C\\C: valid", "C\0O: invalid", "OCC: valid"]
+    assert pycchem.canonicalize_batch(["C", "C\0O", "O"]) == ["C", None, "O"]
+
+    source.write_bytes(b"CCO\n\xff\n")
+    for command in ("canonicalize", "validate"):
+        assert main([command, "-f", str(source)]) == 1
+        assert "Error reading file" in capsys.readouterr().err
 
 
 def test_validate():
@@ -69,6 +83,8 @@ def test_are_equivalent():
     assert pycchem.are_equivalent("CCO", "OCC") is True
     assert pycchem.are_equivalent("CCO", "CCC") is False
     assert pycchem.are_equivalent("c1ccccc1", "C1=CC=CC=C1") is True
+    assert pycchem.are_equivalent("F/C=C/Cl", "Cl/C=C/F")
+    assert not pycchem.are_equivalent("F/C=C/Cl", "Cl/C=C\\F")
 
 
 def test_sanitize_unsalt():
@@ -87,7 +103,7 @@ def test_sanitize_neutralize():
 
     # Neutralize carboxylate
     result = pycchem.sanitize("CC(=O)[O-]", operations=["neutralize"])
-    assert "-" not in result or "O-" not in result
+    assert pycchem.are_equivalent(result, "CC(=O)O")
 
 
 def test_sanitize_complete():
@@ -108,6 +124,19 @@ def test_molecule_class():
     assert str(mol) == "CCO"
 
 
+def test_shallow_copy_keeps_native_molecule_alive():
+    import copy
+    import gc
+    import pycchem
+
+    original = pycchem.Molecule("OCC")
+    duplicate = copy.copy(original)
+    del original
+    gc.collect()
+    assert duplicate.canonical_smiles == "CCO"
+    assert duplicate.descriptor("CarbonCount") == 2
+
+
 def test_molecule_descriptors():
     """Test descriptor computation."""
     import pycchem
@@ -115,29 +144,24 @@ def test_molecule_descriptors():
     mol = pycchem.Molecule("CCO")
     descs = mol.descriptors()
 
-    # Check some basic descriptors exist
-    assert "MolecularWeight" in descs or "CarbonCount" in descs
-
-    # Check specific descriptors
-    specific = mol.descriptors(["CarbonCount", "OxygenCount"])
-    if "CarbonCount" in specific:
-        assert specific["CarbonCount"] == 2
-    if "OxygenCount" in specific:
-        assert specific["OxygenCount"] == 1
+    assert descs["MolecularWeight"] == pytest.approx(46.069)
+    assert descs["WCLogP"] == pytest.approx(-0.0014)
+    assert mol.descriptors(["CarbonCount", "OxygenCount"]) == {"CarbonCount": 2, "OxygenCount": 1}
+    descs["CarbonCount"] = 100
+    assert mol.descriptors()["CarbonCount"] == 2
 
 
 def test_compute_descriptor():
-    """Test single descriptor computation."""
     import pycchem
-
     mol = pycchem.Molecule("CCO")
-
-    # Test if any descriptor works
-    try:
-        value = mol.descriptor("CarbonCount")
-        assert value == 2
-    except Exception:
-        pass  # Descriptor might not exist
+    assert mol.descriptor("CarbonCount") == 2
+    assert mol.descriptor("carboncount") == 2
+    with pytest.raises(pycchem.CChemError):
+        mol.descriptor("does_not_exist")
+    assert mol.descriptors(["unknown", "TPSA"]) == {"unknown": None, "TPSA": 20.23}
+    assert mol.descriptors([]) == {}
+    with pytest.raises(TypeError):
+        mol.descriptors("TPSA")
 
 
 def test_list_descriptors():
@@ -145,7 +169,8 @@ def test_list_descriptors():
     import pycchem
 
     names = pycchem.list_descriptors()
-    assert len(names) > 100  # Should have many descriptors
+    assert len(names) > 1600
+    assert len(set(map(str.lower, names))) == len(names)
     assert all(isinstance(n, str) for n in names)
 
 
@@ -167,6 +192,24 @@ def test_error_handling():
 
     with pytest.raises((ParseError, pycchem.CChemError)):
         pycchem.canonicalize("invalid_smiles_xyz123")
+
+
+def test_compute_cli(capsys, tmp_path):
+    import csv
+    import pycchem
+    from pycchem.cli import main
+    args = ["compute", "-S", "CCO", "-d"]
+    assert main(args + ["ExactMass,CarbonCount"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["ExactMass: 46.041864812", "CarbonCount: 2"]
+    dest = tmp_path / "descriptors.csv"
+    assert main(args + ["WCLogP,TPSA", "-o", str(dest)]) == 0
+    with dest.open(newline="") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == ["descriptor", "value"]
+    assert [row[0] for row in rows[1:]] == ["WCLogP", "TPSA"]
+    assert float(rows[1][1]) == pycchem.Molecule("CCO").descriptor("WCLogP")
+    assert main(args + ["typo"]) != 0
+    assert "typo" in capsys.readouterr().err
 
 
 def test_molecule_repr():

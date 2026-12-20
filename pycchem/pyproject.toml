@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel", "cffi>=1.15.0"]
+requires = ["setuptools>=77", "wheel", "cffi>=1.15.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pycchem"
-version = "1.1.3"
+version = "2.0.0"
 description = "High-performance cheminformatics library - Python bindings for cchem"
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE", "LICENSE-RDKit.txt", "LICENSE-Mordred.txt", "LICENSE-xxHash.txt"]
 requires-python = ">=3.9"
 authors = [
     {name = "cchem developers"}
@@ -24,7 +25,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
@@ -38,9 +38,11 @@ classifiers = [
 ]
 dependencies = [
     "cffi>=1.15.0",
+    "rich-argparse>=1.4.0",
 ]
 
 [project.optional-dependencies]
+qsar = ["numpy>=1.23", "scipy>=1.9"]
 dev = [
     "pytest>=7.0",
     "pytest-benchmark",
@@ -58,9 +60,6 @@ cchem = "pycchem.cli:main"
 [tool.setuptools]
 packages = ["pycchem"]
 package-dir = {"" = "src"}
-
-[tool.setuptools.package-data]
-pycchem = ["*.so", "*.dylib", "*.dll", "*.pyd"]
 
 [tool.cibuildwheel]
 build = "cp39-* cp310-* cp311-* cp312-* cp313-*"

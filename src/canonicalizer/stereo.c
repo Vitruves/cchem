@@ -151,8 +151,6 @@ cchem_status_t stereo_detect_double_bonds(molecule_t* mol, stereo_info_t* info) 
         db->bond_idx = i;
         db->atom1 = bond->atom1;
         db->atom2 = bond->atom2;
-        db->stereo = bond->stereo;
-        db->is_specified = (bond->stereo != STEREO_NONE || bond->stereo_type != BOND_NONE);
 
         /* Find reference atoms for E/Z determination */
         atom_t* a1 = molecule_get_atom(mol, bond->atom1);
@@ -176,6 +174,9 @@ cchem_status_t stereo_detect_double_bonds(molecule_t* mol, stereo_info_t* info) 
             }
         }
 
+        db->stereo = bond->stereo != STEREO_NONE ? bond->stereo :
+                     stereo_calc_ez(mol, i, db->ref_atom1, db->ref_atom2);
+        db->is_specified = db->stereo != STEREO_NONE;
         info->num_double_bonds++;
     }
 
@@ -200,14 +201,55 @@ cchem_status_t stereo_detect_centers(molecule_t* mol, stereo_info_t* info) {
 /* Determine chirality based on neighbor ordering */
 chirality_t stereo_calc_chirality(const molecule_t* mol, int center_atom,
                                   const int* neighbors, int num_neighbors) {
-    (void)mol;
-    (void)center_atom;
-    (void)neighbors;
-    (void)num_neighbors;
+    const atom_t* a = molecule_get_atom_const(mol, center_atom);
+    if (!a || a->chirality == CHIRALITY_NONE || !neighbors || a->implicit_h_count > 1 ||
+        num_neighbors < 1 || num_neighbors > 4 ||
+        num_neighbors != a->num_stereo_neighbors + a->implicit_h_count)
+        return CHIRALITY_NONE;
 
-    /* For proper implementation, would need to compute the parity of the
-     * permutation from input order to canonical order */
-    return CHIRALITY_CW;  /* Placeholder */
+    /* For [C@H] at a component start the H precedes all neighbors.
+     * Else it follows the incoming bond. Only the original parse can
+     * tell us which, independently of the output traversal. */
+    int input[4];
+    int hpos = a->stereo_has_previous ? 1 : 0;
+    for (int j = 0, k = 0; j < num_neighbors; j++)
+        input[j] = a->implicit_h_count && j == hpos ? -1 : a->stereo_neighbors[k++];
+    return stereo_permute_chirality(a->chirality, input, neighbors, num_neighbors);
+}
+
+/* Read a directional bond from either endpoint. */
+static int bond_direction(const bond_t* b, int from) {
+    bond_type_t type = bond_is_stereo(b->stereo_type) ? b->stereo_type : b->type;
+    if (!bond_is_stereo(type)) return 0;
+    int direction = type == BOND_UP ? 1 : -1;
+    return (b->stereo_atom >= 0 ? b->stereo_atom : b->atom1) == from ? direction : -direction;
+}
+
+/* Read a slash relative to the double-bond end and the requested
+ * substituent. The two substituents point in opposite directions. */
+static int substituent_direction(const molecule_t* mol, int center, int other, int ref) {
+    const atom_t* a = &mol->atoms[center];
+    if (ref == other || !atom_is_bonded_to(a, ref)) return 0;
+    int direction = 0;
+    for (int j = 0; j < a->num_neighbors; j++) {
+        if (a->neighbors[j] == other) continue;
+        const bond_t* b = &mol->bonds[a->neighbor_bonds[j]];
+        int sign = bond_direction(b, center);
+        if (!sign) continue;
+        if (a->neighbors[j] != ref) sign = -sign;
+        if (direction && direction != sign) return 0;
+        direction = sign;
+    }
+    return direction;
+}
+
+stereo_ez_t stereo_calc_ez(const molecule_t* mol, int bond_idx, int ref1, int ref2) {
+    const bond_t* b = molecule_get_bond_const(mol, bond_idx);
+    if (!b || b->type != BOND_DOUBLE) return STEREO_NONE;
+    int left = substituent_direction(mol, b->atom1, b->atom2, ref1);
+    int right = substituent_direction(mol, b->atom2, b->atom1, ref2);
+    if (!left || !right) return STEREO_NONE;
+    return left == right ? STEREO_CIS : STEREO_TRANS;
 }
 
 void stereo_invert_chirality(atom_t* atom) {
@@ -231,68 +273,30 @@ void stereo_invert_chirality(atom_t* atom) {
     }
 }
 
-/* Permutation parity calculation */
-static int permutation_parity(const int* perm, int n) {
-    int* visited = (int*)calloc(n, sizeof(int));
-    if (!visited) return 0;
-
-    int parity = 0;
-
-    for (int i = 0; i < n; i++) {
-        if (!visited[i]) {
-            int cycle_len = 0;
-            int j = i;
-
-            while (!visited[j]) {
-                visited[j] = 1;
-                j = perm[j];
-                cycle_len++;
-            }
-
-            /* Each cycle of length k contributes k-1 to parity */
-            parity += (cycle_len - 1);
-        }
-    }
-
-    free(visited);
-    return parity % 2;
-}
-
 chirality_t stereo_permute_chirality(chirality_t orig, const int* old_order,
                                      const int* new_order, int n) {
-    if (orig == CHIRALITY_NONE) return CHIRALITY_NONE;
-
-    /* Calculate permutation from old to new order */
-    int* perm = (int*)calloc(n, sizeof(int));
-    if (!perm) return orig;
-
+    if (orig == CHIRALITY_NONE || !old_order || !new_order || n < 1 || n > MAX_NEIGHBORS)
+        return CHIRALITY_NONE;
+    int perm[MAX_NEIGHBORS];
+    bool odd = false;
     for (int i = 0; i < n; i++) {
-        for (int j = 0; j < n; j++) {
-            if (old_order[i] == new_order[j]) {
-                perm[i] = j;
-                break;
-            }
+        int j = 0;
+        while (j < n && old_order[i] != new_order[j]) j++;
+        if (j == n) return CHIRALITY_NONE;
+        perm[i] = j;
+        for (int k = 0; k < i; k++) {
+            if (perm[k] == j) return CHIRALITY_NONE;
+            if (perm[k] > j) odd = !odd;
         }
     }
-
-    int parity = permutation_parity(perm, n);
-
-#if 0  /* Debug */
-    fprintf(stderr, "  permutation: ");
-    for (int i = 0; i < n; i++) fprintf(stderr, "%d ", perm[i]);
-    fprintf(stderr, "-> parity=%d\n", parity);
-#endif
-
-    free(perm);
-
-    chirality_t result = orig;
-    /* Odd parity inverts chirality */
-    if (parity % 2 == 1) {
-        if (orig == CHIRALITY_CW) result = CHIRALITY_CCW;
-        if (orig == CHIRALITY_CCW) result = CHIRALITY_CW;
+    if (!odd) return orig;
+    switch (orig) {
+        case CHIRALITY_CW: return CHIRALITY_CCW;
+        case CHIRALITY_CCW: return CHIRALITY_CW;
+        case CHIRALITY_TH1: return CHIRALITY_TH2;
+        case CHIRALITY_TH2: return CHIRALITY_TH1;
+        default: return orig;
     }
-
-    return result;
 }
 
 chirality_t stereo_get_canonical_chirality(const molecule_t* mol, int atom_idx,
@@ -300,50 +304,7 @@ chirality_t stereo_get_canonical_chirality(const molecule_t* mol, int atom_idx,
     const atom_t* atom = molecule_get_atom_const(mol, atom_idx);
     if (!atom || atom->chirality == CHIRALITY_NONE) return CHIRALITY_NONE;
 
-    /*
-     * Get original neighbor order from parsing.
-     * For bracket atoms like [C@H], the order in SMILES is:
-     * 1. From-atom (implicit, the atom we came from in the chain) - if present
-     * 2. H (explicitly written in bracket notation)
-     * 3. Branch atoms / ring closures
-     * 4. Main chain continuation
-     *
-     * stereo_neighbors stores: [from, branch1, branch2, ...] if there was a from-atom
-     * For atoms at the START of SMILES (no from-atom), stereo_neighbors just has
-     * the neighbors in SMILES order.
-     */
-    int orig_neighbors[4];
-    int num_orig = 0;
-
-    /* Check if this atom had a from-atom in the original SMILES */
-    bool had_from_atom = false;
-    if (atom->num_stereo_neighbors > 0) {
-        /* Use from_atom parameter: if from_atom >= 0, there's a from-atom in canon order,
-         * so there was likely one in original too. If from_atom < 0, this is start atom. */
-        had_from_atom = (from_atom >= 0) || (atom->stereo_neighbors[0] < atom->index);
-    }
-
-    if (atom->implicit_h_count > 0 && atom->num_stereo_neighbors > 0) {
-        if (had_from_atom) {
-            /* For [C@H] notation with from-atom: from-atom first, then H, then rest */
-            orig_neighbors[num_orig++] = atom->stereo_neighbors[0];  /* from-atom */
-            orig_neighbors[num_orig++] = -1;  /* H at position 1 */
-            for (int i = 1; i < atom->num_stereo_neighbors && num_orig < 4; i++) {
-                orig_neighbors[num_orig++] = atom->stereo_neighbors[i];
-            }
-        } else {
-            /* For [C@H] at START of SMILES (no from-atom): H first, then neighbors */
-            orig_neighbors[num_orig++] = -1;  /* H first in bracket notation */
-            for (int i = 0; i < atom->num_stereo_neighbors && num_orig < 4; i++) {
-                orig_neighbors[num_orig++] = atom->stereo_neighbors[i];
-            }
-        }
-    } else {
-        /* No implicit H - just use stereo_neighbors as-is */
-        for (int i = 0; i < atom->num_stereo_neighbors && num_orig < 4; i++) {
-            orig_neighbors[num_orig++] = atom->stereo_neighbors[i];
-        }
-    }
+    if (atom_get_degree(atom) > 4) return CHIRALITY_NONE;
 
     /*
      * Build canonical neighbor order based on SMILES output order.
@@ -420,46 +381,78 @@ chirality_t stereo_get_canonical_chirality(const molecule_t* mol, int atom_idx,
         canon_neighbors[num_canon++] = unvisited_neighbors[i];
     }
 
-#if 0  /* Debug output */
-    fprintf(stderr, "stereo_get_canonical_chirality: atom %d, from_atom=%d, orig_chirality=%d\n",
-            atom_idx, from_atom, atom->chirality);
-    fprintf(stderr, "  had_from_atom=%d, stereo_neighbors[0]=%d, atom->index=%d\n",
-            had_from_atom, atom->num_stereo_neighbors > 0 ? atom->stereo_neighbors[0] : -999, atom->index);
-    fprintf(stderr, "  stereo_neighbors: ");
-    for (int i = 0; i < atom->num_stereo_neighbors; i++) fprintf(stderr, "%d(r%d) ", atom->stereo_neighbors[i], mol->atoms[atom->stereo_neighbors[i]].canon_rank);
-    fprintf(stderr, "\n  orig_neighbors[%d]: ", num_orig);
-    for (int i = 0; i < num_orig; i++) fprintf(stderr, "%d ", orig_neighbors[i]);
-    fprintf(stderr, "\n  canon_neighbors[%d]: ", num_canon);
-    for (int i = 0; i < num_canon; i++) fprintf(stderr, "%d ", canon_neighbors[i]);
-    fprintf(stderr, "\n");
-#endif
-
-#ifdef STEREO_DEBUG
-    fprintf(stderr, "stereo_get_canonical_chirality: atom %d, from_atom=%d, orig_chirality=%d\n",
-            atom_idx, from_atom, atom->chirality);
-    fprintf(stderr, "  orig_neighbors: ");
-    for (int i = 0; i < num_orig; i++) fprintf(stderr, "%d ", orig_neighbors[i]);
-    fprintf(stderr, "\n  canon_neighbors: ");
-    for (int i = 0; i < num_canon; i++) fprintf(stderr, "%d ", canon_neighbors[i]);
-    fprintf(stderr, "\n");
-#endif
-
-    return stereo_permute_chirality(atom->chirality, orig_neighbors, canon_neighbors, num_canon);
+    return stereo_calc_chirality(mol, atom_idx, canon_neighbors, num_canon);
 }
 
 cchem_status_t stereo_canonicalize(molecule_t* mol, stereo_info_t* info,
                                    const int* canon_order) {
     if (!mol || !info) return CCHEM_ERROR_INVALID_INPUT;
+    if (!canon_order) return CCHEM_OK;
+    /* Explicit directions may also occur in large rings, which are not
+     * included in the potential acyclic stereocenter count. */
+    int marked = 0;
+    while (marked < mol->num_bonds && !bond_direction(&mol->bonds[marked], mol->bonds[marked].atom1))
+        marked++;
+    if (marked == mol->num_bonds) return CCHEM_OK;
 
-    /*
-     * Note: We don't pre-calculate canonical chirality here because
-     * the correct chirality depends on the DFS traversal order (from_atom),
-     * which isn't known until SMILES writing time.
-     *
-     * The actual chirality calculation happens in smiles_write_atom()
-     * via stereo_get_canonical_chirality() with the actual from_atom.
-     */
-    (void)canon_order;  /* Unused - chirality computed during SMILES writing */
+    /* Reversing every slash around a double bond preserves E/Z. A slash
+     * shared by conjugated alkenes couples their choices, so orient each
+     * connected set together. Tetrahedral parity still depends on the
+     * writer's actual traversal and is handled there. */
+    enum { EZ_PENDING = 1, EZ_KEEP, EZ_FLIP };
+    int* state = calloc(2 * mol->num_atoms, sizeof(*state));
+    if (!state) return CCHEM_ERROR_MEMORY;
+    int* queue = state + mol->num_atoms;
+    for (int i = 0; i < mol->num_bonds; i++) {
+        const bond_t* b = &mol->bonds[i];
+        if (b->type == BOND_DOUBLE) state[b->atom1] = state[b->atom2] = EZ_PENDING;
+    }
 
+    for (int k = 0; k < mol->num_atoms; k++) {
+        int root = canon_order[k];
+        if (root < 0 || root >= mol->num_atoms) {
+            free(state);
+            return CCHEM_ERROR_INVALID_INPUT;
+        }
+        if (state[root] != EZ_PENDING) continue;
+        const atom_t* a = &mol->atoms[root];
+        int ref = -1, direction = 0;
+        for (int j = 0; j < a->num_neighbors; j++) {
+            int sign = bond_direction(&mol->bonds[a->neighbor_bonds[j]], root);
+            int rank = mol->atoms[a->neighbors[j]].canon_rank;
+            if (sign && (ref < 0 || rank < ref)) {
+                ref = rank;
+                direction = sign;
+            }
+        }
+        if (!direction) continue;
+        /* The first marked neighbor in canonical order points up when
+         * viewed from the lower-ranked endpoint. */
+        state[root] = (direction > 0) == (a->canon_rank < ref) ? EZ_KEEP : EZ_FLIP;
+        int tail = 0;
+        queue[tail++] = root;
+        for (int head = 0; head < tail; head++) {
+            int i = queue[head];
+            const atom_t* center = &mol->atoms[i];
+            for (int j = 0; j < center->num_neighbors; j++) {
+                int next = center->neighbors[j];
+                if (state[next] != EZ_PENDING) continue;
+                const bond_t* b = &mol->bonds[center->neighbor_bonds[j]];
+                if (b->type != BOND_DOUBLE && !bond_direction(b, i)) continue;
+                state[next] = state[root];
+                queue[tail++] = next;
+            }
+        }
+    }
+
+    for (int i = 0; i < mol->num_bonds; i++) {
+        bond_t* b = &mol->bonds[i];
+        if (state[b->atom1] != EZ_FLIP && state[b->atom2] != EZ_FLIP) continue;
+        if (bond_is_stereo(b->stereo_type))
+            b->stereo_type = b->stereo_type == BOND_UP ? BOND_DOWN : BOND_UP;
+        if (bond_is_stereo(b->type))
+            b->type = b->type == BOND_UP ? BOND_DOWN : BOND_UP;
+    }
+    free(state);
     return CCHEM_OK;
 }

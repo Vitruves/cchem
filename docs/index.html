@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>cchem: chemistry starts with C</title>
+  <meta name="description" content="cchem is a cheminformatics engine in plain C11: canonical SMILES, thousands of molecular descriptors, fingerprints and 2D/3D depiction, with hand-written ARM NEON kernels and nothing between your molecules and the processor." />
+  <meta name="theme-color" content="#000000" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="cchem: chemistry starts with C" />
+  <meta property="og:description" content="Cheminformatics in plain C11: canonical SMILES, thousands of descriptors, fingerprints and 2D/3D depiction." />
+  <meta property="og:image" content="https://vitruves.github.io/cchem/assets/logo.png" />
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
+  <link rel="icon" type="image/png" href="assets/favicon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300..700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="top">
+    <a class="brand" href="#main" aria-label="cchem, top of page">
+      <img src="assets/logo.svg" alt="" width="28" height="28" />
+      <span>cchem</span>
+    </a>
+    <nav class="top-nav" aria-label="Sections">
+      <a href="#descriptors">Descriptors</a>
+      <a href="#speed">Speed</a>
+      <a href="#accuracy">Accuracy</a>
+      <a href="#install">Install</a>
+    </nav>
+    <div class="top-links">
+      <a href="https://github.com/Vitruves/cchem" rel="noopener">GitHub</a>
+      <a class="pill" href="#install">Install</a>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- One canvas stays in place while the page scrolls: the dots of the C move into the descriptor field. -->
+    <section class="stage" id="stage" aria-label="cchem and its descriptors">
+      <div class="stage-pin" id="stage-pin">
+        <canvas id="field-canvas" role="img" aria-label="A letter C made of one dot per descriptor. Scrolling rearranges the dots into a grid grouped by descriptor family."></canvas>
+
+        <div class="hero-copy" id="hero-copy">
+          <div class="hero-text">
+            <h1 id="slogan">Chemistry starts with&nbsp;C.</h1>
+            <p class="triple">The letter. The element. The language.</p>
+            <p class="lede">cchem is cheminformatics in plain C11, with nothing between your molecules and the processor. <span class="live-only">This C is made of <span data-total>4,022</span> dots: one for every descriptor it computes.</span></p>
+            <div class="cta">
+              <button class="cmd" type="button" data-copy="pip install pycchem">
+                <code>pip install pycchem</code>
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+                <span class="cmd-done" aria-live="polite"></span>
+              </button>
+              <a class="link" href="#install">or build the C library</a>
+            </div>
+          </div>
+          <div class="c-space" id="c-space" aria-hidden="true"></div>
+          <a class="scroll-hint" href="#descriptors">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+            Scroll to take the C apart
+          </a>
+        </div>
+
+        <div class="field-copy" id="field-copy">
+          <h2><span data-total>4,022</span> descriptors. One call.</h2>
+          <div class="controls" role="group" aria-label="What the dots show">
+            <button type="button" class="seg is-on" data-lens="family" aria-pressed="true">Families</button>
+            <button type="button" class="seg" data-lens="molecule" aria-pressed="false">One molecule</button>
+            <button type="button" class="seg" data-lens="audit" aria-pressed="false">Checked against RDKit</button>
+          </div>
+          <div class="field-space" id="field-space"></div>
+          <div class="picker-slot">
+            <div class="picker" id="family-chips" role="group" aria-label="Descriptor families"></div>
+            <div class="picker molecules" id="molecule-picker" role="group" aria-label="Molecules, drawn by cchem" hidden></div>
+            <div class="picker key" id="audit-key" hidden></div>
+          </div>
+          <p class="field-note" id="field-note" aria-live="polite"></p>
+        </div>
+      </div>
+      <span class="stage-end" id="descriptors"></span>
+    </section>
+
+    <!-- Speed -->
+    <section id="speed" class="band">
+      <div class="band-head">
+        <h2>Built for whole libraries.</h2>
+        <p class="sub" id="speed-sub">cchem (C/pthreads), pycchem (Python), RDKit, Open Babel, Mordred and PaDEL-Descriptor featurize the same 1,513 drug-like molecules on the same laptop.</p>
+      </div>
+      <div class="figure">
+        <div class="controls-row">
+          <div class="controls" role="group" aria-label="Feature set">
+            <button type="button" class="seg is-on" data-regime="desc" aria-pressed="true">Descriptors</button>
+            <button type="button" class="seg" data-regime="desc_fp" aria-pressed="false">Descriptors and fingerprints</button>
+          </div>
+          <div class="controls" role="group" aria-label="Timing">
+            <button type="button" class="seg is-on" data-timing="fresh" aria-pressed="true">New process</button>
+            <button type="button" class="seg" data-timing="warm" aria-pressed="false">Already running</button>
+          </div>
+          <div class="controls" role="group" aria-label="Speed basis">
+            <button type="button" class="seg is-on" data-speed-unit="mol" aria-pressed="true">Absolute (mol/s)</button>
+            <button type="button" class="seg" data-speed-unit="desc" aria-pressed="false">Per descriptor (desc/s)</button>
+          </div>
+        </div>
+        <div class="chart" id="chart-speed" data-placeholder="Throughput of the four toolkits on the same 1,513 molecules"></div>
+        <p class="caption" id="cap-speed">Molecules per second, longer is better.</p>
+      </div>
+    </section>
+
+    <!-- Accuracy -->
+    <section id="accuracy" class="band">
+      <div class="band-head">
+        <h2>Same folds. Same models. Four toolkits.</h2>
+        <p class="sub">Eleven public physicochemical and biological panels, 5-fold scaffold cross-validation, evaluated with LightGBM, XGBoost, Random Forest and Ridge / Logistic Regression. The feature set chosen above applies here too.</p>
+      </div>
+
+      <div class="figure">
+        <div class="controls-row">
+          <div class="controls" role="group" aria-label="Downstream model">
+            <button type="button" class="seg is-on" data-model="lgbm" aria-pressed="true">LightGBM</button>
+            <button type="button" class="seg" data-model="xgb" aria-pressed="false">XGBoost</button>
+            <button type="button" class="seg" data-model="rf" aria-pressed="false">Random Forest</button>
+            <button type="button" class="seg" data-model="linear" aria-pressed="false">Ridge / Logistic</button>
+          </div>
+          <div class="controls" role="group" aria-label="Regression metric">
+            <button type="button" class="seg is-on" data-metric="rmse" aria-pressed="true">RMSE</button>
+            <button type="button" class="seg" data-metric="r2" aria-pressed="false">R²</button>
+          </div>
+        </div>
+        <div class="chart" id="chart-regression" data-placeholder="RMSE and R² on five regression panels"></div>
+        <p class="caption" id="cap-regression">Regression, pooled out-of-fold predictions.</p>
+      </div>
+
+      <div class="figure">
+        <div class="chart" id="chart-roc" data-placeholder="ROC curves on six classification panels"></div>
+        <p class="caption" id="cap-roc">Classification, ROC curves from pooled out-of-fold predictions.</p>
+      </div>
+
+      <div class="protocol" id="protocol">
+        <h3>
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.4 2.9 8.3 7 10 4.1-1.7 7-5.6 7-10V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>
+          What cchem is not allowed to use
+        </h3>
+        <p id="protocol-text">Descriptors that were fitted to a panel, or designed while looking at it, are removed from cchem before that panel is scored. The exact list ships with the results.</p>
+      </div>
+
+      <details class="raw">
+        <summary>
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h16M4 19h16M9 5v14M15 5v14"/></svg>
+          Raw numbers
+        </summary>
+        <div id="raw-tables"><p class="pending-block">The benchmark is still running. Tables appear here when it finishes.</p></div>
+      </details>
+    </section>
+
+    <!-- Install -->
+    <section id="install" class="band">
+      <div class="band-head">
+        <h2>Two ways in.</h2>
+        <p class="sub">A Python wheel that carries the compiled engine, or the C library and its command line.</p>
+      </div>
+      <div class="install">
+        <div class="col">
+          <h3>Python</h3>
+          <pre><code>pip install pycchem</code></pre>
+          <pre><code>import pycchem
+
+mol = pycchem.Molecule("CC(=O)Oc1ccccc1C(=O)O")
+mol.canonical_smiles
+mol.descriptors()                  # every descriptor
+mol.descriptors(["MolecularWeight", "WCLogP", "QED"])
+mol.morgan_fingerprint(radius=2)
+pycchem.sanitize("[Na+].CC(=O)[O-]")</code></pre>
+          <p class="note">Wheels for Linux x86-64, macOS (Apple silicon and Intel) and Windows x64, Python 3.9 to 3.13. No RDKit, Open Babel or Java to install.</p>
+        </div>
+        <div class="col">
+          <h3>C library and command line</h3>
+          <pre><code>brew install vitruves/cchem/cchem</code></pre>
+          <pre><code>git clone https://github.com/Vitruves/cchem.git
+cd cchem
+make                                # or: xmake f -m release &amp;&amp; xmake
+make test                           # or: cmake -B build &amp;&amp; cmake --build build</code></pre>
+          <pre><code>./build/cchem compute -f library.parquet -s smiles \
+    -d all -o features.parquet -n 8
+./build/cchem depict -S "c1ccccc1" -o benzene.svg
+./build/cchem split -f data.csv -s smiles \
+    -o train.csv,test.csv --splitting-method scaffold</code></pre>
+          <p class="note">Needs a C11 compiler, CMake 3.16 or later, zlib and zstd; Cairo and libjpeg only for <code>depict</code>. The dense kernels are vectorized by hand for ARM NEON, with a plain C11 path everywhere else.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>cchem, Apache 2.0</span>
+    <a href="https://github.com/Vitruves/cchem">GitHub</a>
+    <a href="https://pypi.org/project/pycchem/">PyPI</a>
+    <a href="https://github.com/Vitruves/cchem/tree/main/benchmarks/qsar">Reproduce the benchmarks</a>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -33,6 +33,14 @@ const char* element_to_symbol(element_t elem);
 /* Check if element is in organic subset (can be written without brackets) */
 bool element_is_organic_subset(element_t elem);
 
+/* Check if element is a metal (for coordination / organometallic bonding) */
+bool element_is_metal(element_t elem);
+
+/* Isotopic H and dummy attachment points have no heavy-atom mass. */
+static inline bool element_is_heavy(element_t elem) {
+    return elem > ELEM_H && elem <= ELEM_Og;
+}
+
 /* Get default valence for element */
 int element_default_valence(element_t elem, int charge);
 

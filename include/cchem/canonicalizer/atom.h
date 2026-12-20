@@ -18,8 +18,10 @@ typedef struct atom {
     element_t element;           /* Atomic number */
     int isotope;                 /* Isotope mass (0 = natural) */
     int charge;                  /* Formal charge */
-    int h_count;                 /* Explicit hydrogen count (-1 = implicit) */
+    int h_count;                 /* Bracket H count (-1 = infer from valence) */
     bool aromatic;               /* Is aromatic */
+    bool stereo_has_previous;    /* A bond precedes this atom in the input SMILES */
+    uint16_t hydrogen_neighbors; /* Bit j marks a separate H atom in neighbors[j] */
     chirality_t chirality;       /* Stereochemistry */
     int chirality_class;         /* For extended chirality (OH, TB) */
 
@@ -31,7 +33,7 @@ typedef struct atom {
 
     /* Computed properties */
     int ring_count;              /* Number of rings containing this atom */
-    int implicit_h_count;        /* Computed implicit hydrogens */
+    int implicit_h_count;        /* Attached H without vertices, including bracket H */
     int total_bond_order;        /* Sum of bond orders */
     int pi_electrons;            /* Pi electrons contributed to aromaticity (1=pyridine-type, 2=pyrrole-type) */
 
@@ -78,8 +80,16 @@ int atom_get_bond_to(const atom_t* atom, int neighbor_idx);
 /* Check if atoms are bonded */
 bool atom_is_bonded_to(const atom_t* atom, int other_idx);
 
+/* Occupied valence from bonds, including delocalized pi electrons.
+ * Excludes implicit H. Returns -1 for an invalid bond index. */
+int atom_bond_valence(const atom_t* atom, const struct molecule* mol);
+
 /* Calculate implicit hydrogen count */
 int atom_calc_implicit_h(const atom_t* atom, const struct molecule* mol);
+
+/* Atomic mass (Da) with isotope labels. exact selects the most abundant
+ * isotope for unlabelled atoms. Excludes attached H and charge correction. */
+double atom_mass(const atom_t* atom, bool exact);
 
 /* Get total degree (including implicit H) */
 int atom_get_degree(const atom_t* atom);

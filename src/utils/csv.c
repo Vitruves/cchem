@@ -8,6 +8,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <stdint.h>
+#include <limits.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -95,7 +97,8 @@ csv_status_t csv_row_add_field(csv_row_t* row, const char* field) {
     if (!row) return CSV_ERROR_INVALID;
 
     if (row->num_fields >= row->capacity) {
-        int new_cap = row->capacity * 2;
+        if (row->capacity > INT_MAX / 2) return CSV_ERROR_MEMORY;
+        int new_cap = row->capacity ? row->capacity * 2 : INITIAL_ROW_CAPACITY;
         char** new_fields = (char**)realloc(row->fields, new_cap * sizeof(char*));
         if (!new_fields) return CSV_ERROR_MEMORY;
         row->fields = new_fields;
@@ -175,6 +178,23 @@ void csv_document_free(csv_document_t* doc) {
     free(doc);
 }
 
+char csv_detect_delimiter(const char* filename) {
+    if (!filename) return ',';
+    const char* ext = strrchr(filename, '.');
+    if (ext && strcasecmp(ext, ".tsv") == 0) {
+        return '\t';
+    }
+    return ',';
+}
+
+csv_reader_t* csv_reader_create_with_delimiter(const char* filename, char delimiter) {
+    csv_reader_t* reader = csv_reader_create(filename);
+    if (reader && delimiter) {
+        reader->delimiter = delimiter;
+    }
+    return reader;
+}
+
 csv_reader_t* csv_reader_create(const char* filename) {
     if (!filename) return NULL;
 
@@ -218,124 +238,91 @@ void csv_reader_free(csv_reader_t* reader) {
     free(reader);
 }
 
-/* Parse a single line into fields */
-static csv_status_t parse_line(csv_reader_t* reader, csv_row_t* row) {
-    csv_row_clear(row);
-
-    if (!row->fields) {
-        row->capacity = INITIAL_ROW_CAPACITY;
-        row->fields = (char**)calloc(row->capacity, sizeof(char*));
-        if (!row->fields) return CSV_ERROR_MEMORY;
-    }
-
-    const char* line = reader->line_buffer;
-    size_t len = strlen(line);
-
-    /* Remove trailing newline/carriage return */
-    while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) {
-        len--;
-    }
-
-    if (len == 0) {
-        return CSV_OK;
-    }
-
-    /* Parse fields */
-    size_t pos = 0;
-    char* field_buf = (char*)malloc(len + 1);
-    if (!field_buf) return CSV_ERROR_MEMORY;
-
-    while (pos <= len) {
-        size_t field_len = 0;
-
-        if (pos < len && line[pos] == reader->quote_char) {
-            /* Quoted field */
-            pos++;  /* Skip opening quote */
-
-            while (pos < len) {
-                if (line[pos] == reader->quote_char) {
-                    if (pos + 1 < len && line[pos + 1] == reader->quote_char) {
-                        /* Escaped quote */
-                        field_buf[field_len++] = reader->quote_char;
-                        pos += 2;
-                    } else {
-                        /* End of quoted field */
-                        pos++;  /* Skip closing quote */
-                        break;
-                    }
-                } else {
-                    field_buf[field_len++] = line[pos++];
-                }
+/* Read a whole record, including embedded newlines inside quoted fields.
+ * An escaped quote toggles the state twice. The parser below checks for
+ * malformed quoting. Return CSV_ERROR_IO with at_eof only at a clean EOF. */
+static csv_status_t read_record(csv_reader_t* reader, size_t* length) {
+    size_t n = 0;
+    bool quoted = false;
+    for (;;) {
+        int ch = getc(reader->file);
+        if (ch == EOF) {
+            if (ferror(reader->file)) return CSV_ERROR_IO;
+            if (!n) {
+                reader->at_eof = true;
+                return CSV_ERROR_IO;
             }
-
-            /* Skip to delimiter or end */
-            while (pos < len && line[pos] != reader->delimiter) {
-                pos++;
-            }
-        } else {
-            /* Unquoted field */
-            while (pos < len && line[pos] != reader->delimiter) {
-                field_buf[field_len++] = line[pos++];
-            }
-        }
-
-        field_buf[field_len] = '\0';
-
-        /* Add field */
-        csv_status_t status = csv_row_add_field(row, field_buf);
-        if (status != CSV_OK) {
-            free(field_buf);
-            return status;
-        }
-
-        /* Skip delimiter */
-        if (pos < len && line[pos] == reader->delimiter) {
-            pos++;
-            /* Handle trailing delimiter */
-            if (pos == len) {
-                csv_row_add_field(row, "");
-            }
-        } else {
+            if (quoted) return CSV_ERROR_PARSE;
             break;
         }
+        if (!ch) return CSV_ERROR_PARSE;
+        if (ch == '\n' && !quoted) break;
+        if (ch == reader->quote_char) quoted = !quoted;
+        if (n + 1 >= reader->line_buffer_size) {
+            if (reader->line_buffer_size > SIZE_MAX / 2) return CSV_ERROR_MEMORY;
+            size_t size = reader->line_buffer_size * 2;
+            char* next = realloc(reader->line_buffer, size);
+            if (!next) return CSV_ERROR_MEMORY;
+            reader->line_buffer = next;
+            reader->line_buffer_size = size;
+        }
+        reader->line_buffer[n++] = (char)ch;
     }
+    if (n && reader->line_buffer[n-1] == '\r') n--;
+    reader->line_buffer[n] = '\0';
+    if (!reader->current_line && n >= 3 && !memcmp(reader->line_buffer, "\xef\xbb\xbf", 3)) {
+        memmove(reader->line_buffer, reader->line_buffer + 3, n - 2);
+        n -= 3;
+    }
+    reader->current_line++;
+    *length = n;
+    return CSV_OK;
+}
 
-    free(field_buf);
+/* Decode one field in place. The read position always stays at or
+ * ahead of the write position, even for doubled quotes. */
+static csv_status_t next_field(char** cursor, char delimiter, char quote) {
+    char* src = *cursor;
+    char* dst = src;
+    if (*src == quote) {
+        src++;
+        for (;;) {
+            if (!*src) return CSV_ERROR_PARSE;
+            if (*src == quote) {
+                src++;
+                if (*src != quote) break;
+            }
+            *dst++ = *src++;
+        }
+        if (*src && *src != delimiter) return CSV_ERROR_PARSE;
+    } else {
+        while (*src && *src != delimiter) {
+            if (*src == quote) return CSV_ERROR_PARSE;
+            src++;
+        }
+        dst = src;
+    }
+    *cursor = *src ? src + 1 : NULL;
+    *dst = '\0';
     return CSV_OK;
 }
 
 csv_status_t csv_reader_next(csv_reader_t* reader, csv_row_t* row) {
     if (!reader || !row) return CSV_ERROR_INVALID;
-
-    if (reader->at_eof || !reader->file) {
-        return CSV_ERROR_IO;
+    if (reader->at_eof || !reader->file) return CSV_ERROR_IO;
+    csv_row_clear(row);
+    size_t len;
+    csv_status_t status = read_record(reader, &len);
+    if (status != CSV_OK || !len) return status;
+    char* cursor = reader->line_buffer;
+    while (cursor) {
+        const char* field = cursor;
+        status = next_field(&cursor, reader->delimiter, reader->quote_char);
+        if (status != CSV_OK) return status;
+        status = csv_row_add_field(row, field);
+        if (status != CSV_OK) return status;
     }
-
-    /* Read line */
-    if (fgets(reader->line_buffer, (int)reader->line_buffer_size, reader->file) == NULL) {
-        reader->at_eof = true;
-        return CSV_ERROR_IO;
-    }
-
-    reader->current_line++;
-
-    /* Handle very long lines */
-    while (strchr(reader->line_buffer, '\n') == NULL && !feof(reader->file)) {
-        size_t current_len = strlen(reader->line_buffer);
-        size_t new_size = reader->line_buffer_size * 2;
-        char* new_buf = (char*)realloc(reader->line_buffer, new_size);
-        if (!new_buf) return CSV_ERROR_MEMORY;
-
-        reader->line_buffer = new_buf;
-        reader->line_buffer_size = new_size;
-
-        if (fgets(reader->line_buffer + current_len,
-                  (int)(new_size - current_len), reader->file) == NULL) {
-            break;
-        }
-    }
-
-    return parse_line(reader, row);
+    return CSV_OK;
 }
 
 bool csv_reader_at_end(const csv_reader_t* reader) {
@@ -351,6 +338,14 @@ int csv_reader_get_line(const csv_reader_t* reader) {
 const char* csv_reader_get_error(const csv_reader_t* reader) {
     if (!reader) return "NULL reader";
     return reader->error_msg;
+}
+
+csv_writer_t* csv_writer_create_with_delimiter(const char* filename, char delimiter) {
+    csv_writer_t* writer = csv_writer_create(filename);
+    if (writer && delimiter) {
+        writer->delimiter = delimiter;
+    }
+    return writer;
 }
 
 csv_writer_t* csv_writer_create(const char* filename) {
@@ -378,11 +373,16 @@ csv_writer_t* csv_writer_create(const char* filename) {
     return writer;
 }
 
-void csv_writer_free(csv_writer_t* writer) {
-    if (!writer) return;
-
-    if (writer->file) fclose(writer->file);
+csv_status_t csv_writer_finish(csv_writer_t* writer) {
+    if (!writer) return CSV_ERROR_INVALID;
+    csv_status_t status = CSV_OK;
+    if (writer->file && fclose(writer->file) != 0) status = CSV_ERROR_IO;
     free(writer);
+    return status;
+}
+
+void csv_writer_free(csv_writer_t* writer) {
+    if (writer) csv_writer_finish(writer);
 }
 
 const char* csv_sanitize_numeric(const char* field) {
@@ -478,110 +478,72 @@ const char* csv_sanitize_numeric(const char* field) {
     return field;
 }
 
-/* Fast buffered row writing - avoid per-character fputc overhead */
-csv_status_t csv_writer_write_row(csv_writer_t* writer, const csv_row_t* row) {
-    if (!writer || !row || !writer->file) return CSV_ERROR_INVALID;
-
-    /* Use thread-local static buffer for speed (avoid malloc per row) */
-    static __thread char line_buf[65536];
-    char* buf_end = line_buf + sizeof(line_buf) - 2;
-    char* p = line_buf;
-
-    for (int i = 0; i < row->num_fields; i++) {
-        if (i > 0 && p < buf_end) {
-            *p++ = writer->delimiter;
+/* One encoder for normal, bulk and header writes. A numeric-looking
+ * string can still contain a delimiter, a quote or a line break. */
+static csv_status_t format_line(csv_line_buffer_t* line, const char** fields, int count,
+                                char delimiter, char quote) {
+    if (count < 0 || (count && !fields)) return CSV_ERROR_INVALID;
+    size_t pos = 0;
+    for (int i = 0; i < count; i++) {
+        const char* field = fields[i] ? fields[i] : "";
+        size_t len = 0, escaped = 0;
+        /* A lone empty field must remain distinct from a blank record. */
+        bool quoted = count == 1 && !*field;
+        for (; field[len]; len++) {
+            char c = field[len];
+            if (c == delimiter || c == quote || c == '\r' || c == '\n') quoted = true;
+            if (c == quote) escaped++;
         }
-
-        const char* field = row->fields[i] ? row->fields[i] : "";
-
-        /* Check if quoting needed while copying (single pass) */
-        bool needs_quote = false;
-        for (const char* f = field; *f; f++) {
-            if (*f == writer->delimiter || *f == '"' || *f == '\n' || *f == '\r') {
-                needs_quote = true;
-                break;
-            }
+        if (pos > SIZE_MAX - 5 || len > SIZE_MAX - 5 - pos ||
+            escaped > SIZE_MAX - 5 - pos - len) return CSV_ERROR_MEMORY;
+        size_t need = pos + len + escaped + 5;
+        if (need > line->capacity) {
+            size_t cap = line->capacity > SIZE_MAX / 2 ? need : line->capacity * 2;
+            if (cap < 256) cap = 256;
+            if (cap < need) cap = need;
+            char* buf = realloc(line->data, cap);
+            if (!buf) return CSV_ERROR_MEMORY;
+            line->data = buf;
+            line->capacity = cap;
         }
-
-        if (needs_quote) {
-            if (p < buf_end) *p++ = writer->quote_char;
-            for (const char* f = field; *f && p < buf_end; f++) {
-                if (*f == writer->quote_char && p < buf_end - 1) {
-                    *p++ = writer->quote_char;
-                }
-                *p++ = *f;
-            }
-            if (p < buf_end) *p++ = writer->quote_char;
+        if (i) line->data[pos++] = delimiter;
+        if (quoted) line->data[pos++] = quote;
+        if (!escaped) {
+            memcpy(line->data + pos, field, len);
+            pos += len;
         } else {
-            /* Fast copy for unquoted fields */
-            while (*field && p < buf_end) {
-                *p++ = *field++;
+            for (size_t j = 0; j < len; j++) {
+                if (field[j] == quote) line->data[pos++] = quote;
+                line->data[pos++] = field[j];
             }
         }
+        if (quoted) line->data[pos++] = quote;
     }
-
-    *p++ = '\n';
-
-    /* Single write call for entire line */
-    fwrite(line_buf, 1, p - line_buf, writer->file);
+    if (!count && line->capacity < 2) {
+        char* buf = realloc(line->data, 2);
+        if (!buf) return CSV_ERROR_MEMORY;
+        line->data = buf;
+        line->capacity = 2;
+    }
+    line->data[pos++] = '\n';
+    line->data[pos] = '\0';
+    line->len = pos;
     return CSV_OK;
 }
 
-csv_status_t csv_writer_write_fields(csv_writer_t* writer,
-                                     const char** fields, int num_fields) {
-    if (!writer || !fields || !writer->file) return CSV_ERROR_INVALID;
+csv_status_t csv_writer_write_fields(csv_writer_t* writer, const char** fields, int num_fields) {
+    if (!writer || !writer->file) return CSV_ERROR_INVALID;
+    csv_line_buffer_t line = {0};
+    csv_status_t status = format_line(&line, fields, num_fields, writer->delimiter, writer->quote_char);
+    if (status == CSV_OK && fwrite(line.data, 1, line.len, writer->file) != line.len)
+        status = CSV_ERROR_IO;
+    free(line.data);
+    return status;
+}
 
-    /* Direct write - avoid csv_row_t wrapper overhead */
-    static __thread char line_buf[65536];
-    char* buf_end = line_buf + sizeof(line_buf) - 2;
-    char* p = line_buf;
-
-    for (int i = 0; i < num_fields; i++) {
-        if (i > 0 && p < buf_end) {
-            *p++ = writer->delimiter;
-        }
-
-        const char* field = fields[i] ? fields[i] : "";
-
-        /* Fast path: check first char for common numeric cases (no quoting needed) */
-        char first = *field;
-        bool maybe_numeric = (first == '-' || first == '+' || (first >= '0' && first <= '9') || first == '.');
-
-        if (maybe_numeric) {
-            /* Fast copy - numeric fields never need quoting */
-            while (*field && p < buf_end) {
-                *p++ = *field++;
-            }
-        } else {
-            /* Check if quoting needed */
-            bool needs_quote = false;
-            for (const char* f = field; *f; f++) {
-                if (*f == writer->delimiter || *f == '"' || *f == '\n' || *f == '\r') {
-                    needs_quote = true;
-                    break;
-                }
-            }
-
-            if (needs_quote) {
-                if (p < buf_end) *p++ = writer->quote_char;
-                for (const char* f = field; *f && p < buf_end; f++) {
-                    if (*f == writer->quote_char && p < buf_end - 1) {
-                        *p++ = writer->quote_char;
-                    }
-                    *p++ = *f;
-                }
-                if (p < buf_end) *p++ = writer->quote_char;
-            } else {
-                while (*field && p < buf_end) {
-                    *p++ = *field++;
-                }
-            }
-        }
-    }
-
-    *p++ = '\n';
-    fwrite(line_buf, 1, p - line_buf, writer->file);
-    return CSV_OK;
+csv_status_t csv_writer_write_row(csv_writer_t* writer, const csv_row_t* row) {
+    if (!row) return CSV_ERROR_INVALID;
+    return csv_writer_write_fields(writer, (const char**)row->fields, row->num_fields);
 }
 
 const char* csv_writer_get_error(const csv_writer_t* writer) {
@@ -590,22 +552,16 @@ const char* csv_writer_get_error(const csv_writer_t* writer) {
 }
 
 int csv_count_rows(const char* filename) {
-    if (!filename) return 0;
-
-    FILE* f = fopen(filename, "r");
-    if (!f) return 0;
-
+    csv_reader_t* reader = csv_reader_create(filename);
+    if (!reader) return 0;
+    size_t len;
     int count = 0;
-    char buf[4096];
-
-    while (fgets(buf, sizeof(buf), f)) {
-        /* Skip empty lines */
-        char* p = buf;
-        while (*p && isspace(*p)) p++;
-        if (*p) count++;
+    while (read_record(reader, &len) == CSV_OK) {
+        if (count == INT_MAX) break;
+        if (len) count++;
     }
-
-    fclose(f);
+    if (!reader->at_eof) count = 0;
+    csv_reader_free(reader);
     return count;
 }
 
@@ -613,24 +569,20 @@ csv_status_t csv_document_read(csv_document_t* doc, const char* filename,
                                bool first_row_header) {
     if (!doc || !filename) return CSV_ERROR_INVALID;
 
-    csv_reader_t* reader = csv_reader_create(filename);
+    csv_reader_t* reader = csv_reader_create_with_delimiter(filename, doc->delimiter ? doc->delimiter : ',');
     if (!reader) return CSV_ERROR_IO;
 
-    csv_row_t row;
-    memset(&row, 0, sizeof(row));
-
+    csv_row_t row = {0};
     bool first = true;
     csv_status_t status;
 
     while ((status = csv_reader_next(reader, &row)) == CSV_OK) {
+        if (!row.num_fields) continue;
         if (first && first_row_header) {
-            /* Copy to header */
-            doc->header.capacity = row.capacity;
-            doc->header.num_fields = row.num_fields;
-            doc->header.fields = row.fields;
-            row.fields = NULL;
-            row.num_fields = 0;
-            row.capacity = 0;
+            csv_row_clear(&doc->header);
+            free(doc->header.fields);
+            doc->header = row;
+            row = (csv_row_t){0};
             doc->has_header = true;
             first = false;
             continue;
@@ -639,35 +591,38 @@ csv_status_t csv_document_read(csv_document_t* doc, const char* filename,
 
         /* Ensure capacity */
         if (doc->num_rows >= doc->rows_capacity) {
+            if (doc->rows_capacity > INT_MAX / 2) {
+                status = CSV_ERROR_MEMORY;
+                break;
+            }
             int new_cap = doc->rows_capacity * 2;
             csv_row_t* new_rows = (csv_row_t*)realloc(doc->rows, new_cap * sizeof(csv_row_t));
             if (!new_rows) {
-                csv_reader_free(reader);
-                return CSV_ERROR_MEMORY;
+                status = CSV_ERROR_MEMORY;
+                break;
             }
             doc->rows = new_rows;
             doc->rows_capacity = new_cap;
         }
 
         /* Move row data */
-        doc->rows[doc->num_rows].capacity = row.capacity;
-        doc->rows[doc->num_rows].num_fields = row.num_fields;
-        doc->rows[doc->num_rows].fields = row.fields;
-        doc->num_rows++;
-
-        row.fields = NULL;
-        row.num_fields = 0;
-        row.capacity = 0;
+        doc->rows[doc->num_rows++] = row;
+        row = (csv_row_t){0};
     }
 
+    /* A parse failure may leave a partially decoded row. Only a clean EOF
+     * means the whole document was read. */
+    csv_row_clear(&row);
+    free(row.fields);
+    if (csv_reader_at_end(reader)) status = CSV_OK;
     csv_reader_free(reader);
-    return CSV_OK;
+    return status;
 }
 
 csv_status_t csv_document_write(const csv_document_t* doc, const char* filename) {
     if (!doc || !filename) return CSV_ERROR_INVALID;
 
-    csv_writer_t* writer = csv_writer_create(filename);
+    csv_writer_t* writer = csv_writer_create_with_delimiter(filename, doc->delimiter ? doc->delimiter : ',');
     if (!writer) return CSV_ERROR_IO;
 
     csv_status_t status;
@@ -690,8 +645,7 @@ csv_status_t csv_document_write(const csv_document_t* doc, const char* filename)
         }
     }
 
-    csv_writer_free(writer);
-    return CSV_OK;
+    return csv_writer_finish(writer);
 }
 
 /* ============================================================================
@@ -769,7 +723,7 @@ void csv_mmap_reader_free(csv_mmap_reader_t* reader) {
 
 const char* csv_mmap_reader_next_line(csv_mmap_reader_t* reader, size_t* len) {
     if (!reader || reader->at_eof || reader->pos >= reader->size) {
-        reader->at_eof = true;
+        if (reader) reader->at_eof = true;
         if (len) *len = 0;
         return NULL;
     }
@@ -778,8 +732,9 @@ const char* csv_mmap_reader_next_line(csv_mmap_reader_t* reader, size_t* len) {
     const char* end = reader->data + reader->size;
     const char* p = start;
 
-    /* Find end of line */
-    while (p < end && *p != '\n') {
+    bool quoted = false;
+    while (p < end && (quoted || *p != '\n')) {
+        if (*p == '"') quoted = !quoted;
         p++;
     }
 
@@ -805,85 +760,24 @@ const char* csv_mmap_reader_next_line(csv_mmap_reader_t* reader, size_t* len) {
     return start;
 }
 
-/* Thread-local buffer for quoted field parsing */
-static __thread char tl_field_buf[65536];
-static __thread size_t tl_field_pos = 0;
-
+/* The mmap compatibility API returns pointers valid until the next
+ * call in this thread. Reject an oversized row instead of truncating it. */
 int csv_mmap_parse_line(const char* line, size_t len, char delimiter,
                         const char** fields, int max_fields) {
-    if (!line || !fields || max_fields <= 0) return -1;
-
-    if (len == 0) {
-        return 0;  /* Empty line = no fields */
+    static _Thread_local char buffer[65536];
+    if (!line || !fields || max_fields <= 0 || len >= sizeof(buffer)) return -1;
+    if (!len) return 0;
+    if (memchr(line, '\0', len)) return -1;
+    memcpy(buffer, line, len);
+    buffer[len] = '\0';
+    char* cursor = buffer;
+    int count = 0;
+    while (cursor) {
+        if (count == max_fields) return -1;
+        fields[count++] = cursor;
+        if (next_field(&cursor, delimiter, '"') != CSV_OK) return -1;
     }
-
-    int num_fields = 0;
-    size_t pos = 0;
-    tl_field_pos = 0;  /* Reset thread-local buffer */
-
-    while (pos <= len && num_fields < max_fields) {
-        if (pos < len && line[pos] == '"') {
-            /* Quoted field - need to copy to handle escaped quotes */
-            pos++;  /* Skip opening quote */
-            size_t field_start = tl_field_pos;
-
-            while (pos < len) {
-                if (line[pos] == '"') {
-                    if (pos + 1 < len && line[pos + 1] == '"') {
-                        /* Escaped quote */
-                        tl_field_buf[tl_field_pos++] = '"';
-                        pos += 2;
-                    } else {
-                        /* End of quoted field */
-                        pos++;
-                        break;
-                    }
-                } else {
-                    tl_field_buf[tl_field_pos++] = line[pos++];
-                }
-            }
-
-            /* Null-terminate the field */
-            tl_field_buf[tl_field_pos++] = '\0';
-            fields[num_fields++] = tl_field_buf + field_start;
-
-            /* Skip to delimiter or end */
-            while (pos < len && line[pos] != delimiter) pos++;
-
-        } else {
-            /* Unquoted field - zero-copy pointer directly into mmap'd data */
-            const char* field_start = line + pos;
-            size_t field_len = 0;
-
-            while (pos < len && line[pos] != delimiter) {
-                pos++;
-                field_len++;
-            }
-
-            /* For unquoted fields, we need to null-terminate, so copy to buffer */
-            if (tl_field_pos + field_len + 1 < sizeof(tl_field_buf)) {
-                memcpy(tl_field_buf + tl_field_pos, field_start, field_len);
-                tl_field_buf[tl_field_pos + field_len] = '\0';
-                fields[num_fields++] = tl_field_buf + tl_field_pos;
-                tl_field_pos += field_len + 1;
-            }
-        }
-
-        /* Skip delimiter */
-        if (pos < len && line[pos] == delimiter) {
-            pos++;
-            /* Handle trailing delimiter = empty field */
-            if (pos == len && num_fields < max_fields) {
-                tl_field_buf[tl_field_pos] = '\0';
-                fields[num_fields++] = tl_field_buf + tl_field_pos;
-                tl_field_pos++;
-            }
-        } else {
-            break;
-        }
-    }
-
-    return num_fields;
+    return count;
 }
 
 bool csv_mmap_reader_at_end(const csv_mmap_reader_t* reader) {
@@ -966,86 +860,7 @@ csv_status_t csv_bulk_format_row(csv_bulk_writer_t* bulk, int row_idx,
         return CSV_ERROR_INVALID;
     }
 
-    csv_line_buffer_t* line = &bulk->lines[row_idx];
-
-    /* Calculate required size */
-    size_t needed = 0;
-    for (int i = 0; i < num_fields; i++) {
-        const char* field = fields[i] ? fields[i] : "";
-        size_t flen = strlen(field);
-        needed += flen + 3;  /* field + possible quotes + delimiter */
-
-        /* Check if quoting needed */
-        for (const char* p = field; *p; p++) {
-            if (*p == bulk->quote_char) needed++;  /* Escaped quotes */
-        }
-    }
-    needed += 2;  /* newline + null terminator */
-
-    /* Ensure capacity */
-    if (needed > line->capacity) {
-        size_t new_cap = needed * 2;
-        char* new_data = (char*)realloc(line->data, new_cap);
-        if (!new_data) return CSV_ERROR_MEMORY;
-        /* Zero-initialize the new space */
-        memset(new_data + line->capacity, 0, new_cap - line->capacity);
-        line->data = new_data;
-        line->capacity = new_cap;
-    }
-
-    /* Format row */
-    char* p = line->data;
-    char* end = line->data + line->capacity - 2;
-
-    for (int i = 0; i < num_fields; i++) {
-        if (i > 0 && p < end) {
-            *p++ = bulk->delimiter;
-        }
-
-        const char* field = fields[i] ? fields[i] : "";
-
-        /* Fast path: check if numeric (no quoting needed) */
-        char first = *field;
-        bool maybe_numeric = (first == '-' || first == '+' ||
-                              (first >= '0' && first <= '9') ||
-                              first == '.' || first == '\0');
-
-        if (maybe_numeric) {
-            /* Fast copy for numeric/empty fields */
-            while (*field && p < end) {
-                *p++ = *field++;
-            }
-        } else {
-            /* Check if quoting needed */
-            bool needs_quote = false;
-            for (const char* f = field; *f; f++) {
-                if (*f == bulk->delimiter || *f == '"' || *f == '\n' || *f == '\r') {
-                    needs_quote = true;
-                    break;
-                }
-            }
-
-            if (needs_quote) {
-                if (p < end) *p++ = bulk->quote_char;
-                for (const char* f = field; *f && p < end; f++) {
-                    if (*f == bulk->quote_char && p < end - 1) {
-                        *p++ = bulk->quote_char;
-                    }
-                    *p++ = *f;
-                }
-                if (p < end) *p++ = bulk->quote_char;
-            } else {
-                while (*field && p < end) {
-                    *p++ = *field++;
-                }
-            }
-        }
-    }
-
-    *p++ = '\n';
-    line->len = p - line->data;
-
-    return CSV_OK;
+    return format_line(&bulk->lines[row_idx], fields, num_fields, bulk->delimiter, bulk->quote_char);
 }
 
 /* Bulk write all formatted lines to file */
@@ -1161,48 +976,6 @@ csv_status_t csv_write_header_line(FILE* file, const char** fields,
                                     int num_fields, char delimiter) {
     if (!file || !fields || num_fields <= 0) return CSV_ERROR_INVALID;
 
-    char line_buf[65536];
-    char* p = line_buf;
-    char* end = line_buf + sizeof(line_buf) - 2;
-
-    for (int i = 0; i < num_fields; i++) {
-        if (i > 0 && p < end) {
-            *p++ = delimiter;
-        }
-
-        const char* field = fields[i] ? fields[i] : "";
-
-        /* Check if quoting needed */
-        bool needs_quote = false;
-        for (const char* f = field; *f; f++) {
-            if (*f == delimiter || *f == '"' || *f == '\n' || *f == '\r') {
-                needs_quote = true;
-                break;
-            }
-        }
-
-        if (needs_quote) {
-            if (p < end) *p++ = '"';
-            for (const char* f = field; *f && p < end; f++) {
-                if (*f == '"' && p < end - 1) {
-                    *p++ = '"';
-                }
-                *p++ = *f;
-            }
-            if (p < end) *p++ = '"';
-        } else {
-            while (*field && p < end) {
-                *p++ = *field++;
-            }
-        }
-    }
-
-    *p++ = '\n';
-    size_t len = p - line_buf;
-
-    if (fwrite(line_buf, 1, len, file) != len) {
-        return CSV_ERROR_IO;
-    }
-
-    return CSV_OK;
+    csv_writer_t writer = {.file = file, .delimiter = delimiter, .quote_char = '"'};
+    return csv_writer_write_fields(&writer, fields, num_fields);
 }

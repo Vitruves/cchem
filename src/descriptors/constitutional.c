@@ -22,7 +22,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
-#include "cchem/utils/descriptors.h"
+#include "cache.h"
+#include "chemistry.h"
 #include "cchem/canonicalizer/molecule.h"
 #include "cchem/canonicalizer/atom.h"
 #include "cchem/canonicalizer/bond.h"
@@ -30,41 +31,7 @@
 /* Total constitutional extension descriptors */
 #define NUM_CONST_DESCRIPTORS 34
 
-/* Electronegativity values */
-static const double CONST_EN[] = {
-    [ELEM_H]  = 2.20,  [ELEM_C]  = 2.55,  [ELEM_N]  = 3.04,
-    [ELEM_O]  = 3.44,  [ELEM_F]  = 3.98,  [ELEM_P]  = 2.19,
-    [ELEM_S]  = 2.58,  [ELEM_Cl] = 3.16,  [ELEM_Br] = 2.96,
-    [ELEM_I]  = 2.66,  [ELEM_Si] = 1.90,  [ELEM_B]  = 2.04,
-    [ELEM_Se] = 2.55,  [ELEM_As] = 2.18,  [ELEM_Li] = 0.98,
-    [ELEM_Na] = 0.93,  [ELEM_K]  = 0.82,  [ELEM_Mg] = 1.31,
-    [ELEM_Ca] = 1.00,
-};
-
-/* Ionization potential (eV) */
-static const double CONST_IP[] = {
-    [ELEM_H]  = 13.60, [ELEM_C]  = 11.26, [ELEM_N]  = 14.53,
-    [ELEM_O]  = 13.62, [ELEM_F]  = 17.42, [ELEM_P]  = 10.49,
-    [ELEM_S]  = 10.36, [ELEM_Cl] = 12.97, [ELEM_Br] = 11.81,
-    [ELEM_I]  = 10.45, [ELEM_Si] = 8.15,  [ELEM_B]  = 8.30,
-    [ELEM_Se] = 9.75,  [ELEM_As] = 9.82,
-};
-
-/* ============================================================================
- * Helper Functions
- * ============================================================================ */
-
-static inline double get_en(element_t elem) {
-    if (elem <= 0 || elem >= 128) return 2.55;
-    double v = CONST_EN[elem];
-    return (v > 0) ? v : 2.55;
-}
-
-static inline double get_ip(element_t elem) {
-    if (elem <= 0 || elem >= 128) return 11.26;
-    double v = CONST_IP[elem];
-    return (v > 0) ? v : 11.26;
-}
+#include "properties.h"
 
 /* Check if element is a halogen */
 static inline bool is_halogen(element_t elem) {
@@ -74,68 +41,6 @@ static inline bool is_halogen(element_t elem) {
 /* Check if element is a heteroatom (not C, H) */
 static inline bool is_heteroatom(element_t elem) {
     return elem != ELEM_C && elem != ELEM_H;
-}
-
-/* Check if atom is in any ring */
-static bool is_ring_atom(const molecule_t* mol, int atom_idx) {
-    for (int r = 0; r < mol->num_rings && r < MAX_RINGS; r++) {
-        const ring_t* ring = &mol->rings[r];
-        for (int i = 0; i < ring->size; i++) {
-            if (ring->atoms[i] == atom_idx) return true;
-        }
-    }
-    return false;
-}
-
-/* Check if bond is in any ring */
-static bool is_ring_bond(const molecule_t* mol, int atom1, int atom2) {
-    for (int r = 0; r < mol->num_rings && r < MAX_RINGS; r++) {
-        const ring_t* ring = &mol->rings[r];
-        bool found1 = false, found2 = false;
-        for (int i = 0; i < ring->size; i++) {
-            if (ring->atoms[i] == atom1) found1 = true;
-            if (ring->atoms[i] == atom2) found2 = true;
-        }
-        if (found1 && found2) return true;
-    }
-    return false;
-}
-
-/* Get carbon hybridization */
-static int get_carbon_hybridization(const molecule_t* mol, int atom_idx) {
-    const atom_t* atom = &mol->atoms[atom_idx];
-    if (atom->element != ELEM_C) return 0;
-
-    /* Count multiple bonds */
-    int triple = 0, double_bonds = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        int nb = atom->neighbors[i];
-        /* Find bond type */
-        for (int b = 0; b < mol->num_bonds; b++) {
-            const bond_t* bond = &mol->bonds[b];
-            if ((bond->atom1 == atom_idx && bond->atom2 == nb) ||
-                (bond->atom2 == atom_idx && bond->atom1 == nb)) {
-                if (bond->type == BOND_TRIPLE) triple++;
-                else if (bond->type == BOND_DOUBLE) double_bonds++;
-                break;
-            }
-        }
-    }
-
-    if (triple > 0) return 1;  /* sp */
-    if (double_bonds > 0) return 2;  /* sp2 */
-    return 3;  /* sp3 */
-}
-
-/* Check if atom is aromatic */
-static bool is_aromatic_atom(const molecule_t* mol, int atom_idx) {
-    for (int b = 0; b < mol->num_bonds; b++) {
-        const bond_t* bond = &mol->bonds[b];
-        if ((bond->atom1 == atom_idx || bond->atom2 == atom_idx) && bond->aromatic) {
-            return true;
-        }
-    }
-    return false;
 }
 
 /* ============================================================================
@@ -181,23 +86,16 @@ int descriptors_compute_constitutional_all(const molecule_t* mol, descriptor_val
             cnt_nonpolar_heavy++;
         }
 
-        /* Period 2 (C, N, O, F) */
-        if (elem == ELEM_C || elem == ELEM_N || elem == ELEM_O || elem == ELEM_F) {
-            cnt_period2++;
-        }
-
-        /* Period 3 (Si, P, S, Cl) */
-        if (elem == ELEM_Si || elem == ELEM_P || elem == ELEM_S || elem == ELEM_Cl) {
-            cnt_period3++;
-        }
+        if (element_period(elem) == 2) cnt_period2++;
+        if (element_period(elem) == 3) cnt_period3++;
 
         /* EN thresholds */
-        double en = get_en(elem);
+        double en = get_elem_props(elem)->en;
         if (en > 3.0) cnt_high_en++;
         if (en < 2.5) cnt_low_en++;
 
         /* IP thresholds */
-        double ip = get_ip(elem);
+        double ip = get_elem_props(elem)->ie;
         if (ip > 12.0) cnt_high_ip++;
         if (ip < 10.0) cnt_low_ip++;
     }
@@ -235,7 +133,7 @@ int descriptors_compute_constitutional_all(const molecule_t* mol, descriptor_val
         if (e1 == ELEM_H || e2 == ELEM_H) continue;
 
         /* Polar/nonpolar based on EN difference */
-        double en_diff = fabs(get_en(e1) - get_en(e2));
+        double en_diff = fabs(get_elem_props(e1)->en - get_elem_props(e2)->en);
         if (en_diff > 0.5) polar_bonds++;
         else nonpolar_bonds++;
 
@@ -251,43 +149,25 @@ int descriptors_compute_constitutional_all(const molecule_t* mol, descriptor_val
 
         /* Ring vs chain double bonds */
         if (bond->type == BOND_DOUBLE) {
-            if (is_ring_bond(mol, bond->atom1, bond->atom2)) {
+            if (bond->in_ring) {
                 ring_double_bonds++;
             } else {
                 chain_double_bonds++;
             }
         }
 
-        /* Conjugated bonds (aromatic or double adjacent to double) */
-        if (bond->aromatic) {
+        if (conjugated_bond(mol, bond)) {
             conjugated_bonds++;
         }
 
         /* Rotatable bonds in ring (single, not aromatic, in ring) */
-        if (bond->type == BOND_SINGLE && !bond->aromatic &&
-            is_ring_bond(mol, bond->atom1, bond->atom2)) {
+        if (bond_get_order(bond) == 1 && !bond->aromatic && bond->in_ring) {
             rot_in_ring++;
         }
 
-        /* Multi-ring bonds (in more than one ring) */
-        int ring_count = 0;
-        for (int r = 0; r < mol->num_rings && r < MAX_RINGS; r++) {
-            const ring_t* ring = &mol->rings[r];
-            bool found1 = false, found2 = false;
-            for (int i = 0; i < ring->size; i++) {
-                if (ring->atoms[i] == bond->atom1) found1 = true;
-                if (ring->atoms[i] == bond->atom2) found2 = true;
-            }
-            if (found1 && found2) ring_count++;
-        }
-        if (ring_count > 1) multi_ring_bonds++;
-
-        /* Bridging bonds (connects ring systems) */
-        bool a1_ring = is_ring_atom(mol, bond->atom1);
-        bool a2_ring = is_ring_atom(mol, bond->atom2);
-        if (a1_ring && a2_ring && !is_ring_bond(mol, bond->atom1, bond->atom2)) {
-            bridging_bonds++;
-        }
+        if (bond->num_rings > 1) multi_ring_bonds++;
+        if (!bond->in_ring && mol->atoms[bond->atom1].ring_count &&
+            mol->atoms[bond->atom2].ring_count) bridging_bonds++;
 
         /* Terminal bonds (to degree-1 atom) */
         int deg1 = 0, deg2 = 0;
@@ -329,7 +209,7 @@ int descriptors_compute_constitutional_all(const molecule_t* mol, descriptor_val
         const atom_t* atom = &mol->atoms[i];
 
         if (elem == ELEM_C) {
-            int hyb = get_carbon_hybridization(mol, i);
+            int hyb = local_hybridization(mol, &mol->atoms[i]);
             bool has_hetero = false, has_hal = false;
 
             for (int n = 0; n < atom->num_neighbors; n++) {
@@ -344,37 +224,21 @@ int descriptors_compute_constitutional_all(const molecule_t* mol, descriptor_val
             if (hyb == 2 && has_hal) csp2_hal++;
         }
         else if (elem == ELEM_N) {
-            if (is_aromatic_atom(mol, i)) n_aromatic++;
+            if (mol->atoms[i].aromatic) n_aromatic++;
             else n_aliphatic++;
         }
         else if (elem == ELEM_O) {
-            /* Check for carbonyl vs ether */
-            bool is_carbonyl = false;
-            for (int n = 0; n < atom->num_neighbors; n++) {
-                int nb = atom->neighbors[n];
-                if (mol->atoms[nb].element == ELEM_C) {
-                    /* Check bond type */
-                    for (int b = 0; b < mol->num_bonds; b++) {
-                        const bond_t* bond = &mol->bonds[b];
-                        if ((bond->atom1 == i && bond->atom2 == nb) ||
-                            (bond->atom2 == i && bond->atom1 == nb)) {
-                            if (bond->type == BOND_DOUBLE) is_carbonyl = true;
-                            break;
-                        }
-                    }
+            for (int j = 0; j < atom->num_neighbors; j++) {
+                if (mol->atoms[atom->neighbors[j]].element == ELEM_C &&
+                    mol->bonds[atom->neighbor_bonds[j]].type == BOND_DOUBLE) {
+                    o_carbonyl++;
+                    break;
                 }
             }
-            if (is_carbonyl) o_carbonyl++;
-            else if (atom->num_neighbors == 2) o_ether++;
-        }
-        else if (elem == ELEM_S) {
-            /* Check for thioether vs oxidized */
-            int o_neighbors = 0;
-            for (int n = 0; n < atom->num_neighbors; n++) {
-                if (mol->atoms[atom->neighbors[n]].element == ELEM_O) o_neighbors++;
-            }
-            if (o_neighbors >= 1) s_oxidized++;
-            else if (atom->num_neighbors == 2) s_thioether++;
+            if (acyl_neighbors(mol, atom) == 0) o_ether++;
+        } else if (elem == ELEM_S) {
+            if (acyl_neighbors(mol, atom) == 0) s_thioether++;
+            if (oxo_groups(mol, atom).count) s_oxidized++;
         }
     }
 
@@ -396,25 +260,11 @@ int descriptors_compute_constitutional_all(const molecule_t* mol, descriptor_val
  * Individual Descriptor Functions with Caching
  * ============================================================================ */
 
-static _Thread_local const molecule_t* const_cached_mol = NULL;
-static _Thread_local uint64_t const_cached_gen = 0;
-static _Thread_local descriptor_value_t const_cached_values[NUM_CONST_DESCRIPTORS];
-
-static inline void ensure_constitutional_computed(const molecule_t* mol) {
-    uint64_t current_gen = descriptor_cache_generation();
-    if (const_cached_mol != mol || const_cached_gen != current_gen) {
-        descriptors_compute_constitutional_all(mol, const_cached_values);
-        const_cached_mol = mol;
-        const_cached_gen = current_gen;
-    }
-}
+DEFINE_DESCRIPTOR_CACHE(descriptors_compute_constitutional_all, NUM_CONST_DESCRIPTORS)
 
 #define DEFINE_CONST_FUNC(name, idx) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_constitutional_computed(mol); \
-    value->d = const_cached_values[idx].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, idx, value); \
 }
 
 /* Element Combination Counts (12) */
@@ -471,6 +321,18 @@ DEFINE_CONST_FUNC(const_soxidized, 33)
     descriptor_register(&def); \
 } while(0)
 
+static cchem_status_t desc_molecular_weight(const molecule_t* mol, descriptor_value_t* value) {
+    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
+    value->d = molecule_calc_weight(mol);
+    return CCHEM_OK;
+}
+
+static cchem_status_t desc_exact_mass(const molecule_t* mol, descriptor_value_t* value) {
+    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
+    value->d = molecule_exact_mass(mol);
+    return CCHEM_OK;
+}
+
 void descriptors_register_constitutional(void) {
     /* Element Combination Counts */
     REGISTER_CONST("Const_CNO", "Atoms that are C, N, or O", desc_const_cno);
@@ -479,8 +341,8 @@ void descriptors_register_constitutional(void) {
     REGISTER_CONST("Const_HeteroHal", "Heteroatoms + halogens", desc_const_heterohal);
     REGISTER_CONST("Const_PolarHeavy", "Polar heavy atoms (N, O, S, P)", desc_const_polarheavy);
     REGISTER_CONST("Const_NonPolarHeavy", "Non-polar heavy atoms", desc_const_nonpolarheavy);
-    REGISTER_CONST("Const_Period2", "Period 2 atoms (C, N, O, F)", desc_const_period2);
-    REGISTER_CONST("Const_Period3", "Period 3 atoms (Si, P, S, Cl)", desc_const_period3);
+    REGISTER_CONST("Const_Period2", "Period 2 atoms (Li-Ne)", desc_const_period2);
+    REGISTER_CONST("Const_Period3", "Period 3 atoms (Na-Ar)", desc_const_period3);
     REGISTER_CONST("Const_HighEN", "Atoms with EN > 3.0", desc_const_highen);
     REGISTER_CONST("Const_LowEN", "Atoms with EN < 2.5", desc_const_lowen);
     REGISTER_CONST("Const_HighIP", "Atoms with IP > 12 eV", desc_const_highip);
@@ -488,13 +350,13 @@ void descriptors_register_constitutional(void) {
 
     /* Bond Environment Counts */
     REGISTER_CONST("Const_PolarBonds", "Bonds with |EN diff| > 0.5", desc_const_polarbonds);
-    REGISTER_CONST("Const_NonpolarBonds", "Bonds with |EN diff| < 0.5", desc_const_nonpolarbonds);
+    REGISTER_CONST("Const_NonpolarBonds", "Bonds with |EN diff| <= 0.5", desc_const_nonpolarbonds);
     REGISTER_CONST("Const_HeteroBonds", "Bonds involving heteroatoms", desc_const_heterobonds);
     REGISTER_CONST("Const_CarbonOnlyBonds", "C-C bonds", desc_const_carbonbonds);
     REGISTER_CONST("Const_RingDoubleBonds", "Double bonds in rings", desc_const_ringdouble);
     REGISTER_CONST("Const_ChainDoubleBonds", "Double bonds in chains", desc_const_chaindouble);
     REGISTER_CONST("Const_ConjugatedBonds", "Bonds in conjugated systems", desc_const_conjugated);
-    REGISTER_CONST("Const_RotInRing", "Would-be-rotatable in ring", desc_const_rotinring);
+    REGISTER_CONST("Const_RotInRing", "Non-aromatic single bonds in rings", desc_const_rotinring);
     REGISTER_CONST("Const_MultiRingBonds", "Bonds in multiple rings", desc_const_multiringbonds);
     REGISTER_CONST("Const_BridgingBonds", "Bonds connecting ring systems", desc_const_bridging);
     REGISTER_CONST("Const_TerminalBonds", "Bonds to terminal atoms", desc_const_terminalbonds);
@@ -510,5 +372,8 @@ void descriptors_register_constitutional(void) {
     REGISTER_CONST("Const_O_Carbonyl", "O in carbonyl", desc_const_ocarbonyl);
     REGISTER_CONST("Const_O_Ether", "O in ether", desc_const_oether);
     REGISTER_CONST("Const_S_Thioether", "S in thioether", desc_const_sthioether);
-    REGISTER_CONST("Const_S_Oxidized", "S in sulfoxide/sulfone", desc_const_soxidized);
+    REGISTER_CONST("Const_S_Oxidized", "Sulfur centers bearing at least one oxo group", desc_const_soxidized);
+
+    REGISTER_CONST("MolecularWeight", "Average molecular weight including isotope labels (Da)", desc_molecular_weight);
+    REGISTER_CONST("ExactMass", "Monoisotopic mass including charge correction (Da)", desc_exact_mass);
 }

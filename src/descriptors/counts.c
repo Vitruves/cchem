@@ -10,7 +10,7 @@
  * - Element counts: CarbonCount, HydrogenCount, OxygenCount, NitrogenCount,
  *                   PhosphorusCount, SulfurCount, ChlorineCount, BromineCount,
  *                   IodineCount, FluorineCount
- * - AtomCount: Total heavy atoms (non-hydrogen)
+ * - AtomCount: Total heavy atoms (atomic number greater than one)
  * - HeavyAtomCount: Same as AtomCount
  * - TotalBondCount: Total number of bonds
  * - SingleBondCount: Number of single bonds
@@ -26,395 +26,8 @@
 #include "cchem/canonicalizer/molecule.h"
 #include "cchem/canonicalizer/atom.h"
 #include "cchem/canonicalizer/bond.h"
-
-/* ============================================================================
- * Batch Computation - All counts in single pass (thread-safe)
- * ============================================================================ */
-
-#define NUM_COUNT_DESCRIPTORS 83
-
-/* Batch compute ALL count descriptors in minimal passes */
-int descriptors_compute_counts_all(const molecule_t* mol, descriptor_value_t* values) {
-    if (!mol || !values) return -1;
-
-    const int n_atoms = mol->num_atoms;
-    const int n_bonds = mol->num_bonds;
-    const atom_t* atoms = mol->atoms;
-    const bond_t* bonds = mol->bonds;
-
-    /* Initialize all to zero */
-    for (int i = 0; i < NUM_COUNT_DESCRIPTORS; i++) values[i].i = 0;
-
-    /* === SINGLE PASS THROUGH ATOMS === */
-    int64_t c_C=0, c_H=0, c_O=0, c_N=0, c_P=0, c_S=0, c_Cl=0, c_Br=0, c_I=0, c_F=0;
-    int64_t c_heavy=0, c_hetero=0, c_halogen=0, c_aromatic_atom=0;
-    int64_t c_sp3_c=0, c_sp2_c=0, c_sp_c=0;
-    int64_t c_ring_atom=0, c_chain_atom=0, c_terminal=0, c_branch=0, c_quat_c=0;
-    int64_t c_bridgehead=0, c_spiro=0;
-    int64_t c_hbd=0, c_hba=0;
-    int64_t c_charged=0, c_pos=0, c_neg=0, net_charge=0;
-    int64_t c_chiral=0;
-    int64_t c_prim_amine=0, c_sec_amine=0, c_tert_amine=0, c_arom_n=0;
-    int64_t c_hydroxyl=0, c_thiol=0;
-    int64_t c_methyl=0, c_methylene=0, c_methine=0;
-    int64_t c_aliphatic_c=0, c_aromatic_c=0;
-    int64_t c_degree2=0, c_degree3=0, c_degree4=0;
-    int64_t c_polar=0, c_acidic_h=0, c_explicit_h=0, c_conjugated=0;
-
-    for (int i = 0; i < n_atoms; i++) {
-        const atom_t* a = &atoms[i];
-        element_t e = a->element;
-
-        /* Element counts */
-        switch (e) {
-            case ELEM_C: c_C++; break;
-            case ELEM_O: c_O++; break;
-            case ELEM_N: c_N++; break;
-            case ELEM_P: c_P++; break;
-            case ELEM_S: c_S++; break;
-            case ELEM_Cl: c_Cl++; break;
-            case ELEM_Br: c_Br++; break;
-            case ELEM_I: c_I++; break;
-            case ELEM_F: c_F++; break;
-            case ELEM_H: c_explicit_h++; break;
-            default: break;
-        }
-
-        /* Hydrogen count (explicit + implicit) */
-        if (e == ELEM_H) c_H++;
-        else c_H += a->implicit_h_count;
-
-        /* Heavy atom */
-        if (e != ELEM_H) {
-            c_heavy++;
-
-            /* Heteroatom */
-            if (e != ELEM_C) c_hetero++;
-
-            /* Halogen */
-            if (e == ELEM_F || e == ELEM_Cl || e == ELEM_Br || e == ELEM_I) c_halogen++;
-
-            /* Polar */
-            if (e == ELEM_O || e == ELEM_N || e == ELEM_S) c_polar++;
-
-            /* Aromatic */
-            if (a->aromatic) c_aromatic_atom++;
-
-            /* Ring vs chain */
-            if (a->ring_count > 0) c_ring_atom++;
-            else c_chain_atom++;
-
-            /* Degree counting */
-            int heavy_deg = 0;
-            for (int j = 0; j < a->num_neighbors; j++) {
-                if (atoms[a->neighbors[j]].element != ELEM_H) heavy_deg++;
-            }
-
-            if (heavy_deg == 1) c_terminal++;
-            if (heavy_deg >= 3) c_branch++;
-            if (heavy_deg == 2) c_degree2++;
-            if (heavy_deg == 3) c_degree3++;
-            if (heavy_deg == 4) c_degree4++;
-
-            /* Carbon specifics */
-            if (e == ELEM_C) {
-                if (a->aromatic) c_aromatic_c++;
-                else c_aliphatic_c++;
-
-                int total_deg = heavy_deg + a->implicit_h_count;
-                if (total_deg == 4 && !a->aromatic) c_sp3_c++;
-                else if (total_deg == 3 || a->aromatic) c_sp2_c++;
-                else if (total_deg == 2) c_sp_c++;
-
-                if (heavy_deg == 4) c_quat_c++;
-
-                /* Methyl/methylene/methine */
-                if (heavy_deg == 1 && a->implicit_h_count == 3) c_methyl++;
-                if (heavy_deg == 2 && a->implicit_h_count == 2 && !a->aromatic) c_methylene++;
-                if (heavy_deg == 3 && a->implicit_h_count == 1 && !a->aromatic) c_methine++;
-            }
-
-            /* Nitrogen specifics */
-            if (e == ELEM_N) {
-                if (a->aromatic) c_arom_n++;
-                int h_count = a->implicit_h_count;
-                for (int j = 0; j < a->num_neighbors; j++) {
-                    if (atoms[a->neighbors[j]].element == ELEM_H) h_count++;
-                }
-                if (!a->aromatic) {
-                    if (h_count == 2 && heavy_deg == 1) c_prim_amine++;
-                    else if (h_count == 1 && heavy_deg == 2) c_sec_amine++;
-                    else if (h_count == 0 && heavy_deg == 3) c_tert_amine++;
-                }
-            }
-
-            /* H-bond donors/acceptors */
-            if (e == ELEM_O || e == ELEM_N) {
-                c_hba++;
-                int h_count = a->implicit_h_count;
-                for (int j = 0; j < a->num_neighbors; j++) {
-                    if (atoms[a->neighbors[j]].element == ELEM_H) h_count++;
-                }
-                if (h_count > 0) c_hbd++;
-                c_acidic_h += h_count;
-            }
-
-            /* Hydroxyl/thiol */
-            if (e == ELEM_O && heavy_deg == 1 && a->implicit_h_count > 0) c_hydroxyl++;
-            if (e == ELEM_S && heavy_deg == 1 && a->implicit_h_count > 0) c_thiol++;
-
-            /* Bridgehead/spiro */
-            if (a->ring_count >= 2 && heavy_deg >= 3) c_bridgehead++;
-            if (a->ring_count >= 2 && heavy_deg == 4) c_spiro++;
-
-            /* Conjugated (simplified: aromatic or has double bond) */
-            if (a->aromatic) c_conjugated++;
-        }
-
-        /* Charge */
-        if (a->charge != 0) {
-            c_charged++;
-            if (a->charge > 0) c_pos++;
-            else c_neg++;
-            net_charge += a->charge;
-        }
-
-        /* Chirality */
-        if (a->chirality != CHIRALITY_NONE) c_chiral++;
-    }
-
-    /* === SINGLE PASS THROUGH BONDS === */
-    int64_t c_single=0, c_double=0, c_triple=0, c_arom_bond=0, c_ring_bond=0, c_rot=0;
-    int64_t c_stereo_db=0;
-    int64_t c_carbonyl=0, c_carboxyl=0, c_ether=0, c_ester=0, c_amide=0;
-    int64_t c_nitrile=0, c_nitro=0, c_sulfone=0;
-
-    for (int i = 0; i < n_bonds; i++) {
-        const bond_t* b = &bonds[i];
-        const atom_t* a1 = &atoms[b->atom1];
-        const atom_t* a2 = &atoms[b->atom2];
-
-        switch (b->type) {
-            case BOND_SINGLE:
-            case BOND_UP:
-            case BOND_DOWN:
-            case BOND_RING_SINGLE:
-                c_single++;
-                break;
-            case BOND_DOUBLE:
-                c_double++;
-                /* Check carbonyl */
-                if ((a1->element == ELEM_C && a2->element == ELEM_O) ||
-                    (a1->element == ELEM_O && a2->element == ELEM_C)) {
-                    c_carbonyl++;
-                }
-                break;
-            case BOND_TRIPLE:
-                c_triple++;
-                /* Check nitrile */
-                if ((a1->element == ELEM_C && a2->element == ELEM_N) ||
-                    (a1->element == ELEM_N && a2->element == ELEM_C)) {
-                    c_nitrile++;
-                }
-                break;
-            case BOND_AROMATIC:
-                c_arom_bond++;
-                break;
-            default:
-                break;
-        }
-
-        /* Ring bond */
-        if (b->in_ring) c_ring_bond++;
-
-        /* Rotatable (simplified: single, not in ring, heavy-heavy) */
-        if ((b->type == BOND_SINGLE || b->type == BOND_UP || b->type == BOND_DOWN) &&
-            !b->in_ring &&
-            a1->element != ELEM_H && a2->element != ELEM_H &&
-            a1->num_neighbors > 1 && a2->num_neighbors > 1) {
-            c_rot++;
-        }
-
-        /* Stereo double bond */
-        if (b->type == BOND_DOUBLE && b->stereo != STEREO_NONE) c_stereo_db++;
-
-        /* Ether: C-O-C single bond */
-        if (b->type == BOND_SINGLE &&
-            ((a1->element == ELEM_O && a2->element == ELEM_C) ||
-             (a1->element == ELEM_C && a2->element == ELEM_O))) {
-            const atom_t* o_atom = (a1->element == ELEM_O) ? a1 : a2;
-            int c_neighbors = 0;
-            for (int j = 0; j < o_atom->num_neighbors; j++) {
-                if (atoms[o_atom->neighbors[j]].element == ELEM_C) c_neighbors++;
-            }
-            if (c_neighbors == 2 && o_atom->implicit_h_count == 0) c_ether++;
-        }
-    }
-
-    /* === RING COUNTS (from molecule structure) === */
-    int64_t c_rings = mol->num_rings;
-    int64_t c_arom_rings=0, c_aliph_rings=0, c_hetero_rings=0, c_arom_hetero=0;
-    int64_t c_ring3=0, c_ring4=0, c_ring5=0, c_ring6=0, c_large_ring=0;
-    int64_t c_arom5=0, c_arom6=0, c_sat_rings=0, c_carbocycle=0;
-
-    for (int r = 0; r < mol->num_rings; r++) {
-        const ring_t* ring = &mol->rings[r];
-        bool is_arom = ring->aromatic;
-        bool has_hetero = false;
-        bool all_saturated = true;
-        bool all_carbon = true;
-
-        for (int j = 0; j < ring->size; j++) {
-            const atom_t* ra = &atoms[ring->atoms[j]];
-            if (ra->element != ELEM_C) {
-                has_hetero = true;
-                all_carbon = false;
-            }
-            if (ra->aromatic) all_saturated = false;
-        }
-
-        if (is_arom) c_arom_rings++;
-        else c_aliph_rings++;
-
-        if (has_hetero) {
-            c_hetero_rings++;
-            if (is_arom) c_arom_hetero++;
-        }
-
-        if (all_carbon) c_carbocycle++;
-        if (all_saturated) c_sat_rings++;
-
-        switch (ring->size) {
-            case 3: c_ring3++; break;
-            case 4: c_ring4++; break;
-            case 5: c_ring5++; if (is_arom) c_arom5++; break;
-            case 6: c_ring6++; if (is_arom) c_arom6++; break;
-            default: if (ring->size > 6) c_large_ring++; break;
-        }
-    }
-
-    /* === STORE ALL VALUES === */
-    int idx = 0;
-    /* Element counts (10) */
-    values[idx++].i = c_C;
-    values[idx++].i = c_H;
-    values[idx++].i = c_O;
-    values[idx++].i = c_N;
-    values[idx++].i = c_P;
-    values[idx++].i = c_S;
-    values[idx++].i = c_Cl;
-    values[idx++].i = c_Br;
-    values[idx++].i = c_I;
-    values[idx++].i = c_F;
-
-    /* Heteroatom counts (2) */
-    values[idx++].i = c_hetero;
-    values[idx++].i = c_halogen;
-
-    /* Atom counts (3) */
-    values[idx++].i = c_heavy;
-    values[idx++].i = c_heavy;  /* HeavyAtomCount same as AtomCount */
-    values[idx++].i = c_aromatic_atom;
-
-    /* Carbon hybridization (3) */
-    values[idx++].i = c_sp3_c;
-    values[idx++].i = c_sp2_c;
-    values[idx++].i = c_sp_c;
-
-    /* Bond counts (7) */
-    values[idx++].i = n_bonds;
-    values[idx++].i = c_single;
-    values[idx++].i = c_double;
-    values[idx++].i = c_triple;
-    values[idx++].i = c_arom_bond;
-    values[idx++].i = c_ring_bond;
-    values[idx++].i = c_rot;
-
-    /* Ring counts (5) */
-    values[idx++].i = c_rings;
-    values[idx++].i = c_arom_rings;
-    values[idx++].i = c_aliph_rings;
-    values[idx++].i = c_hetero_rings;
-    values[idx++].i = c_arom_hetero;
-
-    /* Ring size counts (5) */
-    values[idx++].i = c_ring3;
-    values[idx++].i = c_ring4;
-    values[idx++].i = c_ring5;
-    values[idx++].i = c_ring6;
-    values[idx++].i = c_large_ring;
-
-    /* Connectivity (7) */
-    values[idx++].i = c_ring_atom;
-    values[idx++].i = c_chain_atom;
-    values[idx++].i = c_terminal;
-    values[idx++].i = c_branch;
-    values[idx++].i = c_quat_c;
-    values[idx++].i = c_bridgehead;
-    values[idx++].i = c_spiro;
-
-    /* H-bonding (2) */
-    values[idx++].i = c_hbd;
-    values[idx++].i = c_hba;
-
-    /* Charge (4) */
-    values[idx++].i = c_charged;
-    values[idx++].i = c_pos;
-    values[idx++].i = c_neg;
-    values[idx++].i = net_charge;
-
-    /* Stereochemistry (2) */
-    values[idx++].i = c_chiral;
-    values[idx++].i = c_stereo_db;
-
-    /* Fragments and unsaturation (2) */
-    values[idx++].i = mol->num_fragments > 0 ? mol->num_fragments : 1;
-    values[idx++].i = c_C - c_H/2 + c_N/2 + 1;  /* Simplified DBE */
-
-    /* Amine classification (4) */
-    values[idx++].i = c_prim_amine;
-    values[idx++].i = c_sec_amine;
-    values[idx++].i = c_tert_amine;
-    values[idx++].i = c_arom_n;
-
-    /* Functional groups (10) */
-    values[idx++].i = c_hydroxyl;
-    values[idx++].i = c_carbonyl;
-    values[idx++].i = c_carboxyl;
-    values[idx++].i = c_ether;
-    values[idx++].i = c_ester;
-    values[idx++].i = c_amide;
-    values[idx++].i = c_nitrile;
-    values[idx++].i = c_nitro;
-    values[idx++].i = c_thiol;
-    values[idx++].i = c_sulfone;
-
-    /* Carbon types (5) */
-    values[idx++].i = c_methyl;
-    values[idx++].i = c_methylene;
-    values[idx++].i = c_methine;
-    values[idx++].i = c_aliphatic_c;
-    values[idx++].i = c_aromatic_c;
-
-    /* Ring classification (4) */
-    values[idx++].i = c_arom5;
-    values[idx++].i = c_arom6;
-    values[idx++].i = c_sat_rings;
-    values[idx++].i = c_carbocycle;
-
-    /* Degree distribution (3) */
-    values[idx++].i = c_degree2;
-    values[idx++].i = c_degree3;
-    values[idx++].i = c_degree4;
-
-    /* Polarity and acidity (4) */
-    values[idx++].i = c_polar;
-    values[idx++].i = c_acidic_h;
-    values[idx++].i = c_explicit_h;
-    values[idx++].i = c_conjugated;
-
-    return NUM_COUNT_DESCRIPTORS;
-}
+#include "chemistry.h"
+#include "../canonicalizer/environment.h"
 
 /* ============================================================================
  * Element Count Descriptors
@@ -438,7 +51,7 @@ static cchem_status_t count_element(const molecule_t* mol, element_t element, de
     return CCHEM_OK;
 }
 
-/* Carbon count (includes implicit hydrogens for total H) */
+/* Carbon count */
 static cchem_status_t desc_carbon_count(const molecule_t* mol, descriptor_value_t* value) {
     return count_element(mol, ELEM_C, value);
 }
@@ -448,16 +61,10 @@ static cchem_status_t desc_hydrogen_count(const molecule_t* mol, descriptor_valu
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
 
     int64_t count = 0;
-    const int n = mol->num_atoms;
-    const atom_t* atoms = mol->atoms;
-
-    for (int i = 0; i < n; i++) {
-        if (atoms[i].element == ELEM_H) {
-            count++;
-        } else {
-            /* Add implicit hydrogens */
-            count += atoms[i].implicit_h_count;
-        }
+    for (int i = 0; i < mol->num_atoms; i++) {
+        const atom_t* a = &mol->atoms[i];
+        /* Even an H vertex can carry a bracket H, as in [2HH]. */
+        count += (a->element == ELEM_H) + a->implicit_h_count;
     }
 
     value->i = count;
@@ -936,16 +543,7 @@ static cchem_status_t desc_oganesson_count(const molecule_t* mol, descriptor_val
 /* Total atom count (heavy atoms only, excludes explicit H) */
 static cchem_status_t desc_atom_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    const int n = mol->num_atoms;
-    const atom_t* atoms = mol->atoms;
-
-    for (int i = 0; i < n; i++) {
-        count += (atoms[i].element != ELEM_H);
-    }
-
-    value->i = count;
+    value->i = molecule_num_heavy_atoms(mol);
     return CCHEM_OK;
 }
 
@@ -959,76 +557,36 @@ static cchem_status_t desc_heavy_atom_count(const molecule_t* mol, descriptor_va
  * Ultra-optimized: single pass through bonds array
  * ============================================================================ */
 
-/* Total bond count */
+/* BOND_NONE as a filter means all heavy-atom edges. */
+static cchem_status_t count_bonds(const molecule_t* mol, bond_type_t filter, descriptor_value_t* value) {
+    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
+    int count = 0;
+    for (int i = 0; i < mol->num_bonds; i++) {
+        bond_type_t type = heavy_bond_type(mol, &mol->bonds[i]);
+        count += filter == BOND_NONE ? type != BOND_NONE : type == filter;
+    }
+    value->i = count;
+    return CCHEM_OK;
+}
+
 static cchem_status_t desc_total_bond_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-    value->i = mol->num_bonds;
-    return CCHEM_OK;
+    return count_bonds(mol, BOND_NONE, value);
 }
 
-/* Single bond count */
 static cchem_status_t desc_single_bond_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    const int n = mol->num_bonds;
-    const bond_t* bonds = mol->bonds;
-
-    for (int i = 0; i < n; i++) {
-        bond_type_t t = bonds[i].type;
-        count += (t == BOND_SINGLE || t == BOND_UP || t == BOND_DOWN || t == BOND_RING_SINGLE);
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return count_bonds(mol, BOND_SINGLE, value);
 }
 
-/* Double bond count */
 static cchem_status_t desc_double_bond_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    const int n = mol->num_bonds;
-    const bond_t* bonds = mol->bonds;
-
-    for (int i = 0; i < n; i++) {
-        count += (bonds[i].type == BOND_DOUBLE);
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return count_bonds(mol, BOND_DOUBLE, value);
 }
 
-/* Triple bond count */
 static cchem_status_t desc_triple_bond_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    const int n = mol->num_bonds;
-    const bond_t* bonds = mol->bonds;
-
-    for (int i = 0; i < n; i++) {
-        count += (bonds[i].type == BOND_TRIPLE);
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return count_bonds(mol, BOND_TRIPLE, value);
 }
 
-/* Aromatic bond count */
 static cchem_status_t desc_aromatic_bond_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    const int n = mol->num_bonds;
-    const bond_t* bonds = mol->bonds;
-
-    for (int i = 0; i < n; i++) {
-        count += bonds[i].aromatic;
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return count_bonds(mol, BOND_AROMATIC, value);
 }
 
 /* ============================================================================
@@ -1203,80 +761,27 @@ static cchem_status_t desc_halogen_count(const molecule_t* mol, descriptor_value
  * Carbon Hybridization Counts
  * ============================================================================ */
 
-/* sp3 Carbon count - carbons with 4 sigma bonds (tetrahedral) */
+static cchem_status_t carbon_hybridization_count(const molecule_t* mol, int hyb,
+                                                  descriptor_value_t* value) {
+    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
+    value->i = 0;
+    for (int i = 0; i < mol->num_atoms; i++) {
+        const atom_t* a = &mol->atoms[i];
+        if (a->element == ELEM_C) value->i += local_hybridization(mol, a) == hyb;
+    }
+    return CCHEM_OK;
+}
+
 static cchem_status_t desc_sp3_carbon_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_C) continue;
-        if (atom->aromatic) continue;
-
-        /* Check bond orders - sp3 has only single bonds */
-        bool has_multiple = false;
-        for (int j = 0; j < atom->num_neighbors && !has_multiple; j++) {
-            int bond_idx = atom->neighbor_bonds[j];
-            bond_type_t bt = mol->bonds[bond_idx].type;
-            has_multiple = (bt == BOND_DOUBLE || bt == BOND_TRIPLE);
-        }
-        count += !has_multiple;
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return carbon_hybridization_count(mol, 3, value);
 }
 
-/* sp2 Carbon count - carbons with double bond or aromatic */
 static cchem_status_t desc_sp2_carbon_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_C) continue;
-
-        if (atom->aromatic) {
-            count++;
-            continue;
-        }
-
-        /* Check for double bond (but not triple) */
-        bool has_double = false;
-        bool has_triple = false;
-        for (int j = 0; j < atom->num_neighbors; j++) {
-            int bond_idx = atom->neighbor_bonds[j];
-            bond_type_t bt = mol->bonds[bond_idx].type;
-            if (bt == BOND_DOUBLE) has_double = true;
-            if (bt == BOND_TRIPLE) has_triple = true;
-        }
-        count += (has_double && !has_triple);
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return carbon_hybridization_count(mol, 2, value);
 }
 
-/* sp Carbon count - carbons with triple bond */
 static cchem_status_t desc_sp_carbon_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_C) continue;
-
-        for (int j = 0; j < atom->num_neighbors; j++) {
-            int bond_idx = atom->neighbor_bonds[j];
-            if (mol->bonds[bond_idx].type == BOND_TRIPLE) {
-                count++;
-                break;
-            }
-        }
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return carbon_hybridization_count(mol, 1, value);
 }
 
 /* Aromatic atom count */
@@ -1296,40 +801,10 @@ static cchem_status_t desc_aromatic_atom_count(const molecule_t* mol, descriptor
  * Connectivity Descriptors
  * ============================================================================ */
 
-/* Rotatable bond count - single non-ring bonds between heavy atoms */
+/* Strict nonterminal rotor count, excluding resonance-restricted bonds. */
 static cchem_status_t desc_rotatable_bond_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_bonds; i++) {
-        const bond_t* bond = &mol->bonds[i];
-
-        /* Must be single bond, not in ring */
-        if (bond->in_ring) continue;
-        bond_type_t bt = bond->type;
-        if (bt != BOND_SINGLE && bt != BOND_UP && bt != BOND_DOWN) continue;
-
-        /* Both atoms must be heavy atoms with degree > 1 */
-        const atom_t* a1 = &mol->atoms[bond->atom1];
-        const atom_t* a2 = &mol->atoms[bond->atom2];
-
-        if (a1->element == ELEM_H || a2->element == ELEM_H) continue;
-        if (a1->num_neighbors <= 1 || a2->num_neighbors <= 1) continue;
-
-        /* Exclude terminal groups like -CH3, -NH2, -OH */
-        /* A rotatable bond should have substituents on both sides */
-        int heavy1 = 0, heavy2 = 0;
-        for (int j = 0; j < a1->num_neighbors; j++) {
-            if (mol->atoms[a1->neighbors[j]].element != ELEM_H) heavy1++;
-        }
-        for (int j = 0; j < a2->num_neighbors; j++) {
-            if (mol->atoms[a2->neighbors[j]].element != ELEM_H) heavy2++;
-        }
-
-        count += (heavy1 > 1 && heavy2 > 1);
-    }
-
-    value->i = count;
+    value->i = molecule_num_rotatable_bonds(mol);
     return CCHEM_OK;
 }
 
@@ -1341,7 +816,7 @@ static cchem_status_t desc_terminal_atom_count(const molecule_t* mol, descriptor
     for (int i = 0; i < mol->num_atoms; i++) {
         const atom_t* atom = &mol->atoms[i];
         if (atom->element == ELEM_H) continue;
-        count += (atom->num_neighbors == 1);
+        count += heavy_degree(mol, atom) == 1;
     }
 
     value->i = count;
@@ -1356,14 +831,14 @@ static cchem_status_t desc_branch_point_count(const molecule_t* mol, descriptor_
     for (int i = 0; i < mol->num_atoms; i++) {
         const atom_t* atom = &mol->atoms[i];
         if (atom->element == ELEM_H) continue;
-        count += (atom->num_neighbors >= 3);
+        count += heavy_degree(mol, atom) >= 3;
     }
 
     value->i = count;
     return CCHEM_OK;
 }
 
-/* Quaternary carbon count - C with 4 non-H neighbors */
+/* Carbon substitution is defined by the number of carbon neighbors. */
 static cchem_status_t desc_quaternary_carbon_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
 
@@ -1372,13 +847,10 @@ static cchem_status_t desc_quaternary_carbon_count(const molecule_t* mol, descri
         const atom_t* atom = &mol->atoms[i];
         if (atom->element != ELEM_C) continue;
 
-        int heavy_neighbors = 0;
-        for (int j = 0; j < atom->num_neighbors; j++) {
-            if (mol->atoms[atom->neighbors[j]].element != ELEM_H) {
-                heavy_neighbors++;
-            }
-        }
-        count += (heavy_neighbors == 4);
+        int carbons = 0;
+        for (int j = 0; j < atom->num_neighbors; j++)
+            carbons += mol->atoms[atom->neighbors[j]].element == ELEM_C;
+        count += carbons == 4;
     }
 
     value->i = count;
@@ -1430,43 +902,19 @@ static cchem_status_t desc_ring_bond_count(const molecule_t* mol, descriptor_val
  * H-Bond Descriptors
  * ============================================================================ */
 
-/* H-bond donor count - OH, NH groups */
 static cchem_status_t desc_hbond_donor_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        element_t e = atom->element;
-
-        /* O and N with attached H are donors */
-        if (e == ELEM_O || e == ELEM_N) {
-            /* Count attached hydrogens (implicit + explicit) */
-            int h_count = atom->implicit_h_count;
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                if (mol->atoms[atom->neighbors[j]].element == ELEM_H) {
-                    h_count++;
-                }
-            }
-            count += (h_count > 0);
-        }
-    }
-
-    value->i = count;
+    value->i = 0;
+    for (int i = 0; i < mol->num_atoms; i++)
+        value->i += hbond_donor(mol, &mol->atoms[i]);
     return CCHEM_OK;
 }
 
-/* H-bond acceptor count - O and N atoms */
 static cchem_status_t desc_hbond_acceptor_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        element_t e = mol->atoms[i].element;
-        count += (e == ELEM_O || e == ELEM_N);
-    }
-
-    value->i = count;
+    value->i = 0;
+    for (int i = 0; i < mol->num_atoms; i++)
+        value->i += hbond_acceptor(mol, &mol->atoms[i]);
     return CCHEM_OK;
 }
 
@@ -1516,13 +964,7 @@ static cchem_status_t desc_negative_charge_count(const molecule_t* mol, descript
 /* Net charge (sum of formal charges) */
 static cchem_status_t desc_net_charge(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t charge = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        charge += mol->atoms[i].charge;
-    }
-
-    value->i = charge;
+    value->i = molecule_calc_charge(mol);
     return CCHEM_OK;
 }
 
@@ -1533,27 +975,18 @@ static cchem_status_t desc_net_charge(const molecule_t* mol, descriptor_value_t*
 /* Chiral center count */
 static cchem_status_t desc_chiral_center_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        chirality_t c = mol->atoms[i].chirality;
-        count += (c != CHIRALITY_NONE);
-    }
-
-    value->i = count;
+    const stereo_counts_t* stats = stereocenters(mol);
+    if (!stats) return CCHEM_ERROR_MEMORY;
+    value->i = stats->assigned;
     return CCHEM_OK;
 }
 
 /* Double bond stereo count (E/Z) */
 static cchem_status_t desc_stereo_double_bond_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_bonds; i++) {
-        count += (mol->bonds[i].stereo != STEREO_NONE);
-    }
-
-    value->i = count;
+    const stereo_counts_t* stats = stereocenters(mol);
+    if (!stats) return CCHEM_ERROR_MEMORY;
+    value->i = stats->ez;
     return CCHEM_OK;
 }
 
@@ -1565,87 +998,27 @@ static cchem_status_t desc_stereo_double_bond_count(const molecule_t* mol, descr
 static cchem_status_t desc_fragment_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
 
-    /* If fragments computed, use that; otherwise count as 1 if connected */
-    if (mol->num_fragments > 0) {
-        value->i = mol->num_fragments;
-    } else {
-        value->i = (mol->num_atoms > 0) ? 1 : 0;
-    }
-    return CCHEM_OK;
+    value->i = molecule_num_fragments(mol);
+    return value->i < 0 ? CCHEM_ERROR_MEMORY : CCHEM_OK;
 }
 
 /* Degree of unsaturation (DBE - double bond equivalents) */
-/* DBE = (2C + 2 + N - H - X) / 2 where X = halogens */
 static cchem_status_t desc_unsaturation_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
 
-    int64_t c_count = 0, h_count = 0, n_count = 0, x_count = 0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        element_t e = atom->element;
-
-        switch (e) {
-            case ELEM_C:
-                c_count++;
-                h_count += atom->implicit_h_count;
-                break;
-            case ELEM_H:
-                h_count++;
-                break;
-            case ELEM_N:
-                n_count++;
-                h_count += atom->implicit_h_count;
-                break;
-            case ELEM_F:
-            case ELEM_Cl:
-            case ELEM_Br:
-            case ELEM_I:
-                x_count++;
-                break;
-            default:
-                h_count += atom->implicit_h_count;
-                break;
-        }
-    }
-
-    /* DBE formula: (2C + 2 + N - H - X) / 2 */
-    value->i = (2 * c_count + 2 + n_count - h_count - x_count) / 2;
-    return CCHEM_OK;
+    value->i = graph_unsaturation(mol);
+    return value->i < 0 ? CCHEM_ERROR_MEMORY : CCHEM_OK;
 }
 
-/* Bridgehead atom count - atoms in multiple rings with degree >= 3 */
 static cchem_status_t desc_bridgehead_atom_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element == ELEM_H) continue;
-        /* Bridgehead: in multiple rings and has degree >= 3 */
-        count += (atom->ring_count >= 2 && atom->num_neighbors >= 3);
-    }
-
-    value->i = count;
+    value->i = ring_junctions(mol).bridgeheads;
     return CCHEM_OK;
 }
 
-/* Spiro atom count - atoms shared by exactly 2 rings with degree 4 */
 static cchem_status_t desc_spiro_atom_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element == ELEM_H) continue;
-        /* Spiro: in exactly 2 rings, degree 4, sp3 carbon */
-        if (atom->ring_count == 2 && atom->num_neighbors == 4 && atom->element == ELEM_C) {
-            /* Check that all 4 neighbors are in different positions of the two rings */
-            count++;
-        }
-    }
-
-    value->i = count;
+    value->i = ring_junctions(mol).spiro;
     return CCHEM_OK;
 }
 
@@ -1653,123 +1026,24 @@ static cchem_status_t desc_spiro_atom_count(const molecule_t* mol, descriptor_va
  * Functional Group Counts
  * ============================================================================ */
 
-/* Helper: count heavy (non-H) neighbors */
-static int count_heavy_neighbors(const molecule_t* mol, const atom_t* atom) {
-    int count = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element != ELEM_H) {
-            count++;
-        }
-    }
-    return count;
+static cchem_status_t amine_count(const molecule_t* mol, int degree, descriptor_value_t* value) {
+    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
+    value->i = 0;
+    for (int i = 0; i < mol->num_atoms; i++)
+        value->i += amine_degree(mol, &mol->atoms[i]) == degree;
+    return CCHEM_OK;
 }
 
-/* Helper: get total H count (implicit + explicit) */
-static int get_total_h(const molecule_t* mol, const atom_t* atom) {
-    int h = atom->implicit_h_count;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element == ELEM_H) {
-            h++;
-        }
-    }
-    return h;
-}
-
-/* Helper: check if atom has double bond to element */
-static bool has_double_bond_to(const molecule_t* mol, const atom_t* atom, element_t elem) {
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        int bond_idx = atom->neighbor_bonds[i];
-        if (mol->bonds[bond_idx].type == BOND_DOUBLE) {
-            if (mol->atoms[atom->neighbors[i]].element == elem) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-/* Helper: check if atom has single bond to element with H */
-static bool has_single_bond_to_with_h(const molecule_t* mol, const atom_t* atom, element_t elem) {
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        int bond_idx = atom->neighbor_bonds[i];
-        bond_type_t bt = mol->bonds[bond_idx].type;
-        if (bt == BOND_SINGLE || bt == BOND_UP || bt == BOND_DOWN) {
-            const atom_t* neighbor = &mol->atoms[atom->neighbors[i]];
-            if (neighbor->element == elem && get_total_h(mol, neighbor) > 0) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-/* Primary amine count - NH2 groups */
 static cchem_status_t desc_primary_amine_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_N) continue;
-        if (atom->aromatic) continue;
-
-        int heavy = count_heavy_neighbors(mol, atom);
-        int h = get_total_h(mol, atom);
-
-        /* Primary amine: 1 heavy neighbor, 2+ H */
-        if (heavy == 1 && h >= 2) {
-            count++;
-        }
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return amine_count(mol, 1, value);
 }
 
-/* Secondary amine count - R-NH-R groups */
 static cchem_status_t desc_secondary_amine_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_N) continue;
-        if (atom->aromatic) continue;
-
-        int heavy = count_heavy_neighbors(mol, atom);
-        int h = get_total_h(mol, atom);
-
-        /* Secondary amine: 2 heavy neighbors, 1 H */
-        if (heavy == 2 && h == 1) {
-            count++;
-        }
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return amine_count(mol, 2, value);
 }
 
-/* Tertiary amine count - R3N groups */
 static cchem_status_t desc_tertiary_amine_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_N) continue;
-        if (atom->aromatic) continue;
-
-        int heavy = count_heavy_neighbors(mol, atom);
-        int h = get_total_h(mol, atom);
-
-        /* Tertiary amine: 3 heavy neighbors, 0 H */
-        if (heavy == 3 && h == 0) {
-            count++;
-        }
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return amine_count(mol, 3, value);
 }
 
 /* Aromatic nitrogen count */
@@ -1790,21 +1064,9 @@ static cchem_status_t desc_aromatic_nitrogen_count(const molecule_t* mol, descri
 static cchem_status_t desc_hydroxyl_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
 
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_O) continue;
-
-        int heavy = count_heavy_neighbors(mol, atom);
-        int h = get_total_h(mol, atom);
-
-        /* Hydroxyl: 1 heavy neighbor, has H */
-        if (heavy == 1 && h >= 1) {
-            count++;
-        }
-    }
-
-    value->i = count;
+    value->i = 0;
+    for (int i = 0; i < mol->num_atoms; i++)
+        value->i += hydroxyl_site(mol, &mol->atoms[i]);
     return CCHEM_OK;
 }
 
@@ -1841,7 +1103,7 @@ static cchem_status_t desc_carboxyl_count(const molecule_t* mol, descriptor_valu
 
         /* Check for C with =O and -OH */
         if (has_double_bond_to(mol, atom, ELEM_O) &&
-            has_single_bond_to_with_h(mol, atom, ELEM_O)) {
+            hydroxyl_neighbors(mol, atom)) {
             count++;
         }
     }
@@ -1850,79 +1112,25 @@ static cchem_status_t desc_carboxyl_count(const molecule_t* mol, descriptor_valu
     return CCHEM_OK;
 }
 
-/* Ether count - C-O-C linkages */
+/* Classify a neutral C-O-C bridge by the number of carbonyl
+ * neighbors. Two indicate an anhydride. One indicates an ester. */
+static cchem_status_t oxygen_bridge_count(const molecule_t* mol, int carbonyls,
+                                          descriptor_value_t* value) {
+    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
+    value->i = 0;
+    for (int i = 0; i < mol->num_atoms; i++) {
+        const atom_t* a = &mol->atoms[i];
+        value->i += a->element == ELEM_O && acyl_neighbors(mol, a) == carbonyls;
+    }
+    return CCHEM_OK;
+}
+
 static cchem_status_t desc_ether_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_O) continue;
-        if (atom->aromatic) continue;  /* Skip furan-type O */
-
-        int h = get_total_h(mol, atom);
-        if (h > 0) continue;  /* Has H, not ether */
-
-        /* Count C neighbors via single bonds */
-        int c_neighbors = 0;
-        bool has_double = false;
-        for (int j = 0; j < atom->num_neighbors; j++) {
-            int bond_idx = atom->neighbor_bonds[j];
-            bond_type_t bt = mol->bonds[bond_idx].type;
-            if (bt == BOND_DOUBLE) {
-                has_double = true;
-                break;
-            }
-            if (mol->atoms[atom->neighbors[j]].element == ELEM_C) {
-                c_neighbors++;
-            }
-        }
-
-        /* Ether: 2 C neighbors via single bonds, no double bond */
-        if (!has_double && c_neighbors == 2) {
-            count++;
-        }
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return oxygen_bridge_count(mol, 0, value);
 }
 
-/* Ester count - C(=O)O-C groups */
 static cchem_status_t desc_ester_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_C) continue;
-
-        /* Check for C with =O and -O-C (no H on that O) */
-        bool has_carbonyl_o = has_double_bond_to(mol, atom, ELEM_O);
-        if (!has_carbonyl_o) continue;
-
-        /* Check for single bond to O that connects to C (not H) */
-        for (int j = 0; j < atom->num_neighbors; j++) {
-            int bond_idx = atom->neighbor_bonds[j];
-            bond_type_t bt = mol->bonds[bond_idx].type;
-            if (bt != BOND_SINGLE && bt != BOND_UP && bt != BOND_DOWN) continue;
-
-            const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-            if (neighbor->element != ELEM_O) continue;
-
-            int o_h = get_total_h(mol, neighbor);
-            int o_heavy = count_heavy_neighbors(mol, neighbor);
-
-            /* O with 2 heavy neighbors (C=O carbon + other C), no H */
-            if (o_h == 0 && o_heavy == 2) {
-                count++;
-                break;
-            }
-        }
-    }
-
-    value->i = count;
-    return CCHEM_OK;
+    return oxygen_bridge_count(mol, 1, value);
 }
 
 /* Amide count - C(=O)N groups */
@@ -1964,13 +1172,11 @@ static cchem_status_t desc_nitrile_count(const molecule_t* mol, descriptor_value
         const bond_t* bond = &mol->bonds[i];
         if (bond->type != BOND_TRIPLE) continue;
 
-        element_t e1 = mol->atoms[bond->atom1].element;
-        element_t e2 = mol->atoms[bond->atom2].element;
-
-        /* C#N triple bond */
-        if ((e1 == ELEM_C && e2 == ELEM_N) || (e1 == ELEM_N && e2 == ELEM_C)) {
-            count++;
-        }
+        const atom_t* a = &mol->atoms[bond->atom1];
+        const atom_t* b = &mol->atoms[bond->atom2];
+        if (a->charge || b->charge) continue;  /* Cyanide and isocyanides */
+        count += (a->element == ELEM_C && b->element == ELEM_N && atom_get_degree(b) == 1) ||
+                 (b->element == ELEM_C && a->element == ELEM_N && atom_get_degree(a) == 1);
     }
 
     value->i = count;
@@ -1981,26 +1187,9 @@ static cchem_status_t desc_nitrile_count(const molecule_t* mol, descriptor_value
 static cchem_status_t desc_nitro_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
 
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_N) continue;
-
-        /* Nitro: N with positive charge, 2 O neighbors */
-        if (atom->charge > 0) {
-            int o_count = 0;
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                if (mol->atoms[atom->neighbors[j]].element == ELEM_O) {
-                    o_count++;
-                }
-            }
-            if (o_count == 2) {
-                count++;
-            }
-        }
-    }
-
-    value->i = count;
+    value->i = 0;
+    for (int i = 0; i < mol->num_atoms; i++)
+        value->i += nitro_nitrogen(mol, &mol->atoms[i]);
     return CCHEM_OK;
 }
 
@@ -2008,50 +1197,27 @@ static cchem_status_t desc_nitro_count(const molecule_t* mol, descriptor_value_t
 static cchem_status_t desc_thiol_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
 
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_S) continue;
-
-        int heavy = count_heavy_neighbors(mol, atom);
-        int h = get_total_h(mol, atom);
-
-        /* Thiol: 1 heavy neighbor, has H */
-        if (heavy == 1 && h >= 1) {
-            count++;
-        }
-    }
-
-    value->i = count;
+    value->i = 0;
+    for (int i = 0; i < mol->num_atoms; i++)
+        value->i += thiol_site(mol, &mol->atoms[i]);
     return CCHEM_OK;
 }
 
-/* Sulfone count - SO2 groups */
+/* Both substituents of a sulfone are carbon atoms. */
 static cchem_status_t desc_sulfone_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int64_t count = 0;
+    value->i = 0;
     for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element != ELEM_S) continue;
-
-        /* Count double bonds to O */
-        int double_o = 0;
-        for (int j = 0; j < atom->num_neighbors; j++) {
-            int bond_idx = atom->neighbor_bonds[j];
-            if (mol->bonds[bond_idx].type == BOND_DOUBLE &&
-                mol->atoms[atom->neighbors[j]].element == ELEM_O) {
-                double_o++;
-            }
+        const atom_t* a = &mol->atoms[i];
+        if (a->element != ELEM_S || a->num_neighbors != 4) continue;
+        int carbons = 0;
+        for (int j = 0; j < a->num_neighbors; j++) {
+            const bond_t* b = &mol->bonds[a->neighbor_bonds[j]];
+            element_t e = mol->atoms[a->neighbors[j]].element;
+            carbons += e == ELEM_C && bond_get_order(b) == 1;
         }
-
-        /* Sulfone: 2 double bonds to O */
-        if (double_o == 2) {
-            count++;
-        }
+        value->i += carbons == 2 && oxo_groups(mol, a).count == 2;
     }
-
-    value->i = count;
     return CCHEM_OK;
 }
 
@@ -2064,8 +1230,8 @@ static cchem_status_t desc_methyl_count(const molecule_t* mol, descriptor_value_
         const atom_t* atom = &mol->atoms[i];
         if (atom->element != ELEM_C) continue;
 
-        int heavy = count_heavy_neighbors(mol, atom);
-        int h = get_total_h(mol, atom);
+        int heavy = heavy_degree(mol, atom);
+        int h = attached_h(mol, atom);
 
         /* Methyl: 1 heavy neighbor, 3 H */
         if (heavy == 1 && h == 3) {
@@ -2087,8 +1253,8 @@ static cchem_status_t desc_methylene_count(const molecule_t* mol, descriptor_val
         if (atom->element != ELEM_C) continue;
         if (atom->ring_count > 0) continue;  /* Not in ring */
 
-        int heavy = count_heavy_neighbors(mol, atom);
-        int h = get_total_h(mol, atom);
+        int heavy = heavy_degree(mol, atom);
+        int h = attached_h(mol, atom);
 
         /* Methylene: 2 heavy neighbors, 2 H, not in ring */
         if (heavy == 2 && h == 2) {
@@ -2110,8 +1276,8 @@ static cchem_status_t desc_methine_count(const molecule_t* mol, descriptor_value
         if (atom->element != ELEM_C) continue;
         if (atom->aromatic) continue;
 
-        int heavy = count_heavy_neighbors(mol, atom);
-        int h = get_total_h(mol, atom);
+        int heavy = heavy_degree(mol, atom);
+        int h = attached_h(mol, atom);
 
         /* Methine: 3 heavy neighbors, 1 H */
         if (heavy == 3 && h == 1) {
@@ -2188,14 +1354,14 @@ static cchem_status_t desc_saturated_ring_count(const molecule_t* mol, descripto
         const ring_t* ring = &mol->rings[i];
         if (ring->aromatic) continue;
 
-        /* Check if any bond in ring is double */
-        bool has_double = false;
-        for (int j = 0; j < ring->size && !has_double; j++) {
-            if (mol->bonds[ring->bonds[j]].type == BOND_DOUBLE) {
-                has_double = true;
+        bool saturated = true;
+        for (int j = 0; j < ring->size; j++) {
+            if (ring->bonds[j] < 0 || bond_get_order(&mol->bonds[ring->bonds[j]]) != 1) {
+                saturated = false;
+                break;
             }
         }
-        count += !has_double;
+        count += saturated;
     }
 
     value->i = count;
@@ -2230,7 +1396,7 @@ static cchem_status_t desc_degree2_atom_count(const molecule_t* mol, descriptor_
     for (int i = 0; i < mol->num_atoms; i++) {
         const atom_t* atom = &mol->atoms[i];
         if (atom->element == ELEM_H) continue;
-        int heavy = count_heavy_neighbors(mol, atom);
+        int heavy = heavy_degree(mol, atom);
         count += (heavy == 2);
     }
 
@@ -2246,7 +1412,7 @@ static cchem_status_t desc_degree3_atom_count(const molecule_t* mol, descriptor_
     for (int i = 0; i < mol->num_atoms; i++) {
         const atom_t* atom = &mol->atoms[i];
         if (atom->element == ELEM_H) continue;
-        int heavy = count_heavy_neighbors(mol, atom);
+        int heavy = heavy_degree(mol, atom);
         count += (heavy == 3);
     }
 
@@ -2262,7 +1428,7 @@ static cchem_status_t desc_degree4_atom_count(const molecule_t* mol, descriptor_
     for (int i = 0; i < mol->num_atoms; i++) {
         const atom_t* atom = &mol->atoms[i];
         if (atom->element == ELEM_H) continue;
-        int heavy = count_heavy_neighbors(mol, atom);
+        int heavy = heavy_degree(mol, atom);
         count += (heavy == 4);
     }
 
@@ -2294,7 +1460,7 @@ static cchem_status_t desc_acidic_proton_count(const molecule_t* mol, descriptor
         element_t e = atom->element;
 
         if (e == ELEM_O || e == ELEM_N) {
-            count += get_total_h(mol, atom);
+            count += attached_h(mol, atom);
         }
     }
 
@@ -2319,29 +1485,9 @@ static cchem_status_t desc_explicit_h_count(const molecule_t* mol, descriptor_va
 static cchem_status_t desc_conjugated_atom_count(const molecule_t* mol, descriptor_value_t* value) {
     if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
 
-    /* Atoms are conjugated if aromatic OR have adjacent single and double bonds */
-    int64_t count = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-        if (atom->element == ELEM_H) continue;
-
-        if (atom->aromatic) {
-            count++;
-            continue;
-        }
-
-        /* Check for both single and double bonds */
-        bool has_single = false, has_double = false;
-        for (int j = 0; j < atom->num_neighbors; j++) {
-            int bond_idx = atom->neighbor_bonds[j];
-            bond_type_t bt = mol->bonds[bond_idx].type;
-            if (bt == BOND_SINGLE || bt == BOND_UP || bt == BOND_DOWN) has_single = true;
-            if (bt == BOND_DOUBLE) has_double = true;
-        }
-        count += (has_single && has_double);
-    }
-
-    value->i = count;
+    value->i = 0;
+    for (int i = 0; i < mol->num_atoms; i++)
+        value->i += conjugated_atom(mol, &mol->atoms[i]);
     return CCHEM_OK;
 }
 
@@ -2498,8 +1644,8 @@ void descriptors_register_counts(void) {
     REGISTER_COUNT_DESC("HalogenCount", "Number of halogen atoms (F, Cl, Br, I)", desc_halogen_count);
 
     /* Atom counts */
-    REGISTER_COUNT_DESC("AtomCount", "Total heavy atoms (non-hydrogen)", desc_atom_count);
-    REGISTER_COUNT_DESC("HeavyAtomCount", "Total heavy atoms (non-hydrogen)", desc_heavy_atom_count);
+    REGISTER_COUNT_DESC("AtomCount", "Atoms with atomic number greater than one", desc_atom_count);
+    REGISTER_COUNT_DESC("HeavyAtomCount", "Atoms with atomic number greater than one", desc_heavy_atom_count);
     REGISTER_COUNT_DESC("AromaticAtomCount", "Number of aromatic atoms", desc_aromatic_atom_count);
 
     /* Carbon hybridization */
@@ -2508,16 +1654,16 @@ void descriptors_register_counts(void) {
     REGISTER_COUNT_DESC("SPCarbonCount", "sp hybridized carbons (linear)", desc_sp_carbon_count);
 
     /* Bond counts */
-    REGISTER_COUNT_DESC("TotalBondCount", "Total number of bonds", desc_total_bond_count);
-    REGISTER_COUNT_DESC("SingleBondCount", "Number of single bonds", desc_single_bond_count);
+    REGISTER_COUNT_DESC("TotalBondCount", "Bonds between heavy atoms", desc_total_bond_count);
+    REGISTER_COUNT_DESC("SingleBondCount", "Single bonds between heavy atoms", desc_single_bond_count);
     REGISTER_COUNT_DESC("DoubleBondCount", "Number of double bonds", desc_double_bond_count);
     REGISTER_COUNT_DESC("TripleBondCount", "Number of triple bonds", desc_triple_bond_count);
     REGISTER_COUNT_DESC("AromaticBondCount", "Number of aromatic bonds", desc_aromatic_bond_count);
     REGISTER_COUNT_DESC("RingBondCount", "Number of bonds in rings", desc_ring_bond_count);
-    REGISTER_COUNT_DESC("RotatableBondCount", "Number of rotatable bonds", desc_rotatable_bond_count);
+    REGISTER_COUNT_DESC("RotatableBondCount", "Number of rotatable bonds (strict)", desc_rotatable_bond_count);
 
     /* Ring counts */
-    REGISTER_COUNT_DESC("RingCount", "Number of rings (SSSR)", desc_ring_count);
+    REGISTER_COUNT_DESC("RingCount", "Number of rings (symmetrized SSSR)", desc_ring_count);
     REGISTER_COUNT_DESC("AromaticRingCount", "Number of aromatic rings", desc_aromatic_ring_count);
     REGISTER_COUNT_DESC("AliphaticRingCount", "Number of non-aromatic rings", desc_aliphatic_ring_count);
     REGISTER_COUNT_DESC("HeterocycleCount", "Rings containing heteroatoms", desc_heterocycle_count);
@@ -2535,13 +1681,13 @@ void descriptors_register_counts(void) {
     REGISTER_COUNT_DESC("ChainAtomCount", "Heavy atoms not in rings", desc_chain_atom_count);
     REGISTER_COUNT_DESC("TerminalAtomCount", "Heavy atoms with degree 1", desc_terminal_atom_count);
     REGISTER_COUNT_DESC("BranchPointCount", "Atoms with degree >= 3", desc_branch_point_count);
-    REGISTER_COUNT_DESC("QuaternaryCarbonCount", "Carbons with 4 non-H neighbors", desc_quaternary_carbon_count);
-    REGISTER_COUNT_DESC("BridgeheadAtomCount", "Atoms in 2+ rings with degree >= 3", desc_bridgehead_atom_count);
+    REGISTER_COUNT_DESC("QuaternaryCarbonCount", "Carbons bonded to four other carbons", desc_quaternary_carbon_count);
+    REGISTER_COUNT_DESC("BridgeheadAtomCount", "Ends of shared ring paths of at least two bonds", desc_bridgehead_atom_count);
     REGISTER_COUNT_DESC("SpiroAtomCount", "Spiro junction atoms", desc_spiro_atom_count);
 
     /* H-bonding */
-    REGISTER_COUNT_DESC("HBondDonorCount", "H-bond donors (OH, NH)", desc_hbond_donor_count);
-    REGISTER_COUNT_DESC("HBondAcceptorCount", "H-bond acceptors (O, N)", desc_hbond_acceptor_count);
+    REGISTER_COUNT_DESC("HBondDonorCount", "H-bond donors (N, O, S)", desc_hbond_donor_count);
+    REGISTER_COUNT_DESC("HBondAcceptorCount", "H-bond acceptors (N, O, S)", desc_hbond_acceptor_count);
 
     /* Charge */
     REGISTER_COUNT_DESC("FormalChargeCount", "Atoms with formal charge", desc_formal_charge_count);
@@ -2550,7 +1696,7 @@ void descriptors_register_counts(void) {
     REGISTER_COUNT_DESC("NetCharge", "Sum of formal charges", desc_net_charge);
 
     /* Stereochemistry */
-    REGISTER_COUNT_DESC("ChiralCenterCount", "Number of chiral centers", desc_chiral_center_count);
+    REGISTER_COUNT_DESC("ChiralCenterCount", "Tetrahedral centers with assigned stereochemistry", desc_chiral_center_count);
     REGISTER_COUNT_DESC("StereoDoubleBondCount", "Double bonds with E/Z stereo", desc_stereo_double_bond_count);
 
     /* Fragments and unsaturation */
@@ -2567,13 +1713,13 @@ void descriptors_register_counts(void) {
     REGISTER_COUNT_DESC("HydroxylCount", "Hydroxyl groups (-OH)", desc_hydroxyl_count);
     REGISTER_COUNT_DESC("CarbonylCount", "Carbonyl groups (C=O)", desc_carbonyl_count);
     REGISTER_COUNT_DESC("CarboxylCount", "Carboxyl groups (-COOH)", desc_carboxyl_count);
-    REGISTER_COUNT_DESC("EtherCount", "Ether linkages (C-O-C)", desc_ether_count);
-    REGISTER_COUNT_DESC("EsterCount", "Ester groups (-COO-)", desc_ester_count);
-    REGISTER_COUNT_DESC("AmideCount", "Amide groups (-CONH-)", desc_amide_count);
-    REGISTER_COUNT_DESC("NitrileCount", "Nitrile groups (-C#N)", desc_nitrile_count);
+    REGISTER_COUNT_DESC("EtherCount", "Ether linkages (non-acyl C-O-C)", desc_ether_count);
+    REGISTER_COUNT_DESC("EsterCount", "Ester linkages (C(=O)-O-C, excluding anhydrides)", desc_ester_count);
+    REGISTER_COUNT_DESC("AmideCount", "Amide carbonyls (including substituted amides and ureas)", desc_amide_count);
+    REGISTER_COUNT_DESC("NitrileCount", "Neutral C#N groups with terminal N", desc_nitrile_count);
     REGISTER_COUNT_DESC("NitroCount", "Nitro groups (-NO2)", desc_nitro_count);
     REGISTER_COUNT_DESC("ThiolCount", "Thiol groups (-SH)", desc_thiol_count);
-    REGISTER_COUNT_DESC("SulfoneCount", "Sulfone groups (-SO2-)", desc_sulfone_count);
+    REGISTER_COUNT_DESC("SulfoneCount", "Sulfones (C-S(=O)2-C)", desc_sulfone_count);
 
     /* Carbon types */
     REGISTER_COUNT_DESC("MethylCount", "Methyl groups (-CH3)", desc_methyl_count);
@@ -2596,6 +1742,50 @@ void descriptors_register_counts(void) {
     /* Polarity and acidity */
     REGISTER_COUNT_DESC("PolarAtomCount", "Polar atoms (O, N, S)", desc_polar_atom_count);
     REGISTER_COUNT_DESC("AcidicProtonCount", "Protons on O or N", desc_acidic_proton_count);
-    REGISTER_COUNT_DESC("ExplicitHCount", "Explicit hydrogen atoms", desc_explicit_h_count);
+    REGISTER_COUNT_DESC("ExplicitHCount", "Separate hydrogen atoms in the input graph", desc_explicit_h_count);
     REGISTER_COUNT_DESC("ConjugatedAtomCount", "Atoms in conjugated systems", desc_conjugated_atom_count);
+}
+
+
+/* Legacy 83-slot layout: ten common elements and 72 other counts.
+ * The last slot was always reserved. Use the same functions as the
+ * named API, which also offers the rest of the periodic table. */
+int descriptors_compute_counts_all(const molecule_t* mol, descriptor_value_t* values) {
+    static const descriptor_compute_fn columns[] = {
+        desc_carbon_count, desc_hydrogen_count, desc_oxygen_count,
+        desc_nitrogen_count, desc_phosphorus_count, desc_sulfur_count,
+        desc_chlorine_count, desc_bromine_count, desc_iodine_count,
+        desc_fluorine_count, desc_heteroatom_count, desc_halogen_count,
+        desc_atom_count, desc_heavy_atom_count, desc_aromatic_atom_count,
+        desc_sp3_carbon_count, desc_sp2_carbon_count, desc_sp_carbon_count,
+        desc_total_bond_count, desc_single_bond_count, desc_double_bond_count,
+        desc_triple_bond_count, desc_aromatic_bond_count, desc_ring_bond_count,
+        desc_rotatable_bond_count, desc_ring_count, desc_aromatic_ring_count,
+        desc_aliphatic_ring_count, desc_heterocycle_count, desc_aromatic_heterocycle_count,
+        desc_ring3_count, desc_ring4_count, desc_ring5_count,
+        desc_ring6_count, desc_large_ring_count, desc_ring_atom_count,
+        desc_chain_atom_count, desc_terminal_atom_count, desc_branch_point_count,
+        desc_quaternary_carbon_count, desc_bridgehead_atom_count, desc_spiro_atom_count,
+        desc_hbond_donor_count, desc_hbond_acceptor_count, desc_formal_charge_count,
+        desc_positive_charge_count, desc_negative_charge_count, desc_net_charge,
+        desc_chiral_center_count, desc_stereo_double_bond_count, desc_fragment_count,
+        desc_unsaturation_count, desc_primary_amine_count, desc_secondary_amine_count,
+        desc_tertiary_amine_count, desc_aromatic_nitrogen_count, desc_hydroxyl_count,
+        desc_carbonyl_count, desc_carboxyl_count, desc_ether_count,
+        desc_ester_count, desc_amide_count, desc_nitrile_count,
+        desc_nitro_count, desc_thiol_count, desc_sulfone_count,
+        desc_methyl_count, desc_methylene_count, desc_methine_count,
+        desc_aliphatic_carbon_count, desc_aromatic_carbon_count, desc_aromatic5_ring_count,
+        desc_aromatic6_ring_count, desc_saturated_ring_count, desc_carbocycle_count,
+        desc_degree2_atom_count, desc_degree3_atom_count, desc_degree4_atom_count,
+        desc_polar_atom_count, desc_acidic_proton_count, desc_explicit_h_count,
+        desc_conjugated_atom_count,
+    };
+    _Static_assert(sizeof(columns) / sizeof(*columns) == 82, "legacy count columns");
+    if (!mol || !values) return -1;
+    for (int i = 0; i < 82; i++) {
+        if (columns[i](mol, &values[i]) != CCHEM_OK) return -1;
+    }
+    values[82].i = 0;
+    return 83;
 }

@@ -10,6 +10,7 @@
 #include "cchem/canonicalizer/invariant.h"
 #include "cchem/canonicalizer/ring_finder.h"
 #include "cchem/canonicalizer/smiles_writer.h"
+#include "canon_internal.h"
 
 /* Default options */
 const canon_options_t CANON_OPTIONS_DEFAULT = {
@@ -77,6 +78,10 @@ canon_context_t* canon_context_create(molecule_t* mol, const canon_options_t* op
     /* Create stereo info if needed */
     if (ctx->options.preserve_stereo) {
         ctx->stereo = stereo_info_create();
+        if (!ctx->stereo) {
+            canon_context_free(ctx);
+            return NULL;
+        }
     }
 
     return ctx;
@@ -197,9 +202,8 @@ cchem_status_t canon_generate_order(canon_context_t* ctx) {
     /* Store in molecule */
     if (ctx->mol->canon_order) free(ctx->mol->canon_order);
     ctx->mol->canon_order = (int*)calloc(ctx->num_atoms, sizeof(int));
-    if (ctx->mol->canon_order) {
-        memcpy(ctx->mol->canon_order, ctx->order, ctx->num_atoms * sizeof(int));
-    }
+    if (!ctx->mol->canon_order) return CCHEM_ERROR_MEMORY;
+    memcpy(ctx->mol->canon_order, ctx->order, ctx->num_atoms * sizeof(int));
 
     return CCHEM_OK;
 }
@@ -215,6 +219,8 @@ cchem_status_t canon_stereo(canon_context_t* ctx) {
     cchem_status_t status = stereo_detect_centers(ctx->mol, ctx->stereo);
     if (status != CCHEM_OK) return status;
 
+    if (!ctx->options.canonical_stereo) return CCHEM_OK;
+
     /* Canonicalize stereochemistry */
     status = stereo_canonicalize(ctx->mol, ctx->stereo, ctx->order);
     if (status != CCHEM_OK) return status;
@@ -225,27 +231,22 @@ cchem_status_t canon_stereo(canon_context_t* ctx) {
 cchem_status_t canon_canonicalize(canon_context_t* ctx) {
     if (!ctx || !ctx->mol) return CCHEM_ERROR_INVALID_INPUT;
 
-    cchem_status_t status;
+    cchem_status_t status = canon_rank_atoms_internal(ctx->mol, &ctx->options, NULL);
+    if (status != CCHEM_OK) {
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg), "Failed to rank atoms");
+        return status;
+    }
 
-    /* Step 1: Calculate initial invariants */
-    status = canon_calc_invariants(ctx);
-    if (status != CCHEM_OK) return status;
+    for (int i = 0; i < ctx->num_atoms; i++) {
+        ctx->ranks[i] = ctx->mol->atoms[i].canon_rank;
+        ctx->order[i] = ctx->mol->canon_order ? ctx->mol->canon_order[i] : i;
+    }
 
-    /* Step 2: Refine invariants */
-    status = canon_refine_invariants(ctx);
-    if (status != CCHEM_OK) return status;
-
-    /* Step 3: Break ties */
-    status = canon_break_ties(ctx);
-    if (status != CCHEM_OK) return status;
-
-    /* Step 4: Generate canonical order */
-    status = canon_generate_order(ctx);
-    if (status != CCHEM_OK) return status;
-
-    /* Step 5: Canonicalize stereochemistry */
-    status = canon_stereo(ctx);
-    if (status != CCHEM_OK) return status;
+    /* Canonicalize E/Z orientation on molecule if requested */
+    if (ctx->options.preserve_stereo && ctx->options.canonical_stereo && ctx->stereo) {
+        status = canon_stereo(ctx);
+        if (status != CCHEM_OK) return status;
+    }
 
     ctx->computed = true;
     ctx->mol->is_canonical = true;
@@ -266,39 +267,45 @@ int canon_get_rank(const canon_context_t* ctx, int atom_idx) {
 
 cchem_status_t molecule_canonicalize(molecule_t* mol, const canon_options_t* options) {
     if (!mol) return CCHEM_ERROR_INVALID_INPUT;
+    return canon_rank_atoms_internal(mol, options, NULL);
+}
 
-    canon_context_t* ctx = canon_context_create(mol, options);
-    if (!ctx) return CCHEM_ERROR_MEMORY;
+char* molecule_canonicalize_inplace_to_smiles(molecule_t* mol, const canon_options_t* options) {
+    if (!mol) return NULL;
 
-    cchem_status_t status = canon_canonicalize(ctx);
+    int stack_sym[256];
+    int* sym_classes = (mol->num_atoms <= 256) ? stack_sym :
+                       (int*)malloc((size_t)mol->num_atoms * sizeof(int));
+    if (!sym_classes) return NULL;
 
-    canon_context_free(ctx);
-    return status;
+    cchem_status_t status = canon_rank_atoms_internal(mol, options, sym_classes);
+    if (status != CCHEM_OK) {
+        if (sym_classes != stack_sym) free(sym_classes);
+        return NULL;
+    }
+
+    smiles_output_options_t output_opts = SMILES_OUTPUT_CANONICAL;
+    if (options) {
+        output_opts.kekulize = options->kekulize;
+        output_opts.show_stereo = options->preserve_stereo && options->use_isomeric;
+        output_opts.show_isotopes = options->use_isotopes;
+        output_opts.show_charges = options->use_charges;
+        output_opts.show_atom_class = !options->remove_atom_maps;
+    }
+
+    char* smiles = molecule_to_smiles_with_sym(mol, &output_opts, sym_classes);
+    if (sym_classes != stack_sym) free(sym_classes);
+    return smiles;
 }
 
 char* molecule_to_canonical_smiles(const molecule_t* mol, const canon_options_t* options) {
     if (!mol) return NULL;
 
-    /* Clone molecule to avoid modifying original */
+    /* Clone molecule to avoid modifying caller's const molecule */
     molecule_t* mol_copy = molecule_clone(mol);
     if (!mol_copy) return NULL;
 
-    /* Canonicalize */
-    cchem_status_t status = molecule_canonicalize(mol_copy, options);
-    if (status != CCHEM_OK) {
-        molecule_free(mol_copy);
-        return NULL;
-    }
-
-    /* Generate SMILES */
-    smiles_output_options_t output_opts = SMILES_OUTPUT_CANONICAL;
-    if (options) {
-        output_opts.show_stereo = options->preserve_stereo;
-        output_opts.show_isotopes = options->use_isotopes;
-    }
-
-    char* smiles = molecule_to_smiles(mol_copy, &output_opts);
-
+    char* smiles = molecule_canonicalize_inplace_to_smiles(mol_copy, options);
     molecule_free(mol_copy);
     return smiles;
 }
@@ -318,8 +325,8 @@ char* smiles_canonicalize(const char* smiles, const canon_options_t* options,
         return NULL;
     }
 
-    /* Generate canonical SMILES */
-    char* canonical = molecule_to_canonical_smiles(mol, options);
+    /* Canonicalize in-place (we own mol) */
+    char* canonical = molecule_canonicalize_inplace_to_smiles(mol, options);
     if (!canonical && error_buf && error_buf_size > 0) {
         snprintf(error_buf, error_buf_size, "Failed to generate canonical SMILES");
     }

@@ -37,7 +37,7 @@ typedef struct molecule {
     bool rings_computed;         /* Have rings been computed */
 
     /* Connectivity */
-    int num_fragments;           /* Number of disconnected fragments */
+    int num_fragments;           /* Cached count, valid when fragment_ids is set */
     int* fragment_ids;           /* Fragment ID for each atom */
 
     /* Properties */
@@ -70,7 +70,8 @@ void molecule_reset(molecule_t* mol);
 /* Add an atom to the molecule, returns atom index or -1 on error */
 int molecule_add_atom(molecule_t* mol, element_t element);
 
-/* Add a pre-configured atom, returns atom index or -1 on error */
+/* Add a pre-configured atom without copying its bonds. The template
+ * may belong to mol. Returns atom index or -1 on error. */
 int molecule_add_atom_full(molecule_t* mol, const atom_t* atom);
 
 /* Add a bond between atoms, returns bond index or -1 on error */
@@ -97,7 +98,9 @@ cchem_status_t molecule_remove_atom(molecule_t* mol, int idx);
 /* Remove bond, returns status */
 cchem_status_t molecule_remove_bond(molecule_t* mol, int idx);
 
-/* Calculate implicit hydrogens for all atoms */
+/* Recalculate H counts, neighbor degrees, charge and molecular weight
+ * after editing atoms or bonds. After topology edits also run
+ * molecule_find_rings before requesting ring-dependent descriptors. */
 void molecule_calc_implicit_h(molecule_t* mol);
 
 /* Find rings using SSSR algorithm */
@@ -109,8 +112,18 @@ cchem_status_t molecule_perceive_aromaticity(molecule_t* mol);
 /* Identify disconnected fragments */
 cchem_status_t molecule_find_fragments(molecule_t* mol);
 
+/* Count all components, including isolated H, even without cached labels.
+ * Returns -1 on allocation failure. */
+int molecule_num_fragments(const molecule_t* mol);
+
 /* Calculate molecular weight */
 double molecule_calc_weight(const molecule_t* mol);
+
+/* Average weight (Da) excluding all H atoms, including D and T. */
+double molecule_calc_heavy_weight(const molecule_t* mol);
+
+/* Monoisotopic mass (Da), accounting for isotope labels and ionic charge. */
+double molecule_exact_mass(const molecule_t* mol);
 
 /* Calculate total charge */
 int molecule_calc_charge(const molecule_t* mol);
@@ -121,10 +134,10 @@ cchem_status_t molecule_validate(const molecule_t* mol);
 /* Check if molecule is connected (single fragment) */
 bool molecule_is_connected(const molecule_t* mol);
 
-/* Get number of heavy atoms */
+/* Number of atoms with atomic number > 1, excluding dummy attachment points. */
 int molecule_num_heavy_atoms(const molecule_t* mol);
 
-/* Get number of rotatable bonds */
+/* Get number of rotatable bonds using the strict descriptor definition. */
 int molecule_num_rotatable_bonds(const molecule_t* mol);
 
 /* Clone a molecule */

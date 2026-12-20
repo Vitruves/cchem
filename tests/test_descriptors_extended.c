@@ -47,7 +47,7 @@ static int tests_failed = 0;
 #define ASSERT_DOUBLE_EQ(a, b, tol) do { \
     double _a = (a); \
     double _b = (b); \
-    if (fabs(_a - _b) > (tol)) { \
+    if (!isfinite(_a) || fabs(_a - _b) > (tol)) { \
         printf("FAILED: %s = %.4f, expected %.4f (tol=%.4f, line %d)\n", #a, _a, _b, (double)(tol), __LINE__); \
         tests_failed++; \
         return; \
@@ -56,7 +56,7 @@ static int tests_failed = 0;
 
 #define ASSERT_DOUBLE_RANGE(a, low, high) do { \
     double _a = (a); \
-    if (_a < (low) || _a > (high)) { \
+    if (!isfinite(_a) || _a < (low) || _a > (high)) { \
         printf("FAILED: %s = %.4f, expected [%.4f, %.4f] (line %d)\n", #a, _a, (double)(low), (double)(high), __LINE__); \
         tests_failed++; \
         return; \
@@ -110,25 +110,21 @@ static double get_desc_double(const char* smiles, const char* desc_name) {
  * =========================================================================== */
 
 TEST(cpsa_benzene) {
-    /* Benzene: symmetric, all carbons slightly positive due to delocalization */
+    /* RDKit Labute contributions and Gasteiger charges on benzene */
     double cpsa1 = get_desc_double(BENZENE, "CPSA_1");  /* Positive SA */
     double cpsa2 = get_desc_double(BENZENE, "CPSA_2");  /* Negative SA */
     double cpsa7 = get_desc_double(BENZENE, "CPSA_7");  /* Near-neutral SA */
 
-    /* Benzene should have mostly near-neutral surface */
-    ASSERT_TRUE(cpsa7 > 0);
-    ASSERT_TRUE(cpsa1 >= 0);
-    ASSERT_DOUBLE_EQ(cpsa2, 0.0, 0.01);  /* No strongly negative atoms */
-
-    /* Total SA should be reasonable for 6 carbons (includes H in VSA calc) */
-    double total_sa = cpsa1 + cpsa7;
-    ASSERT_DOUBLE_RANGE(total_sa, 300.0, 600.0);
+    /* Carbon q is -0.0623. Near-neutral and negative bins overlap. */
+    ASSERT_DOUBLE_EQ(cpsa1, 0, 1e-9);
+    ASSERT_DOUBLE_EQ(cpsa2, 6 * 6.06636706846161, 1e-8);
+    ASSERT_DOUBLE_EQ(cpsa7, cpsa2, 1e-8);
 
     tests_passed++;
 }
 
 TEST(cpsa_ethanol) {
-    /* Ethanol: O is negative, C's are positive */
+    /* Ethanol: O and terminal methyl are negative, methylene positive */
     double cpsa1 = get_desc_double(ETHANOL, "CPSA_1");  /* Positive SA */
     double cpsa2 = get_desc_double(ETHANOL, "CPSA_2");  /* Negative SA */
 
@@ -146,13 +142,9 @@ TEST(cpsa_imatinib) {
     double cpsa2 = get_desc_double(IMATINIB, "CPSA_2");
     double cpsa13 = get_desc_double(IMATINIB, "CPSA_13");  /* Total charge-weighted SA */
 
-    /* Should have both positive and negative contributions */
-    ASSERT_TRUE(cpsa1 > 100);  /* Multiple carbons */
-    ASSERT_TRUE(cpsa2 > 50);   /* Multiple nitrogens */
-    ASSERT_TRUE(cpsa13 != 0);  /* Non-zero charge-weighted SA */
-
-    /* Total SA reasonable for 29 heavy atoms plus hydrogens */
-    ASSERT_DOUBLE_RANGE(cpsa1 + cpsa2, 800.0, 1600.0);
+    ASSERT_DOUBLE_EQ(cpsa1, 91.3654352823, 1e-8);
+    ASSERT_DOUBLE_EQ(cpsa2, 125.941852267, 1e-8);
+    ASSERT_DOUBLE_EQ(cpsa13, 19.613264106, 1e-8);
 
     tests_passed++;
 }
@@ -163,7 +155,8 @@ TEST(hbsa_descriptors) {
     /* Ethanol: O is both donor and acceptor */
     double hbsa1_eth = get_desc_double(ETHANOL, "HBSA_1");  /* Donor SA */
     double hbsa2_eth = get_desc_double(ETHANOL, "HBSA_2");  /* Acceptor SA */
-    ASSERT_TRUE(hbsa1_eth > 0);  /* OH is donor */
+    ASSERT_DOUBLE_EQ(hbsa1_eth, 5.10652739484, 1e-8);
+    ASSERT_DOUBLE_EQ(get_desc_double(ETHANOL, "HBSA_3"), hbsa1_eth, 1e-8);
     ASSERT_TRUE(hbsa2_eth > 0);  /* O is acceptor */
 
     /* Benzene: no H-bond capability */
@@ -508,9 +501,10 @@ TEST(framework_naphthalene) {
     int fused = (int)get_desc_double(NAPHTHALENE, "Frame_FusedPairs");
     ASSERT_EQ(fused, 1);
 
-    /* 2 bridgehead atoms (shared atoms) */
+    /* A fused pair shares one bond, with no bridgeheads. */
     int bridge = (int)get_desc_double(NAPHTHALENE, "Frame_BridgeheadAtoms");
-    ASSERT_EQ(bridge, 2);
+    ASSERT_EQ(bridge, 0);
+    ASSERT_EQ((int)get_desc_double("C1CC2CCC1C2", "Frame_BridgeheadAtoms"), 2);
 
     /* 10 atoms in rings */
     int ring_atoms = (int)get_desc_double(NAPHTHALENE, "Frame_TotalRingAtoms");
@@ -725,9 +719,9 @@ TEST(aspirin_comprehensive) {
     int o_carb = (int)get_desc_double(ASPIRIN, "Const_O_Carbonyl");
     ASSERT_EQ(o_carb, 2);  /* Acetyl C=O and carboxylic C=O */
 
-    /* Ester/ether O */
+    /* The acetyl oxygen belongs to an ester, not an ether. */
     int o_ether = (int)get_desc_double(ASPIRIN, "Const_O_Ether");
-    ASSERT_EQ(o_ether, 1);  /* Ester O */
+    ASSERT_EQ(o_ether, 0);
 
     /* H-bond capability */
     double hbsa_donor = get_desc_double(ASPIRIN, "HBSA_1");
@@ -735,6 +729,244 @@ TEST(aspirin_comprehensive) {
     ASSERT_TRUE(hbsa_donor > 0);  /* Carboxylic OH */
     ASSERT_TRUE(hbsa_acc > 0);    /* Multiple O atoms */
 
+    tests_passed++;
+}
+
+/* ===========================================================================
+ * Edge-Case Reliability & Accuracy Tests
+ * =========================================================================== */
+
+TEST(hybridization_radicals_and_ions) {
+    /* Radicals and unconjugated carbanions/ylides must be sp3 */
+    ASSERT_EQ(get_desc_int("[CH3]", "SP3CarbonCount"), 1);
+    ASSERT_EQ(get_desc_int("[CH3]", "SP2CarbonCount"), 0);
+    ASSERT_DOUBLE_EQ(get_desc_double("[CH3]", "HallKierAlpha"), 0.0, 1e-6);
+    ASSERT_DOUBLE_EQ(get_desc_double("[CH3]", "Kappa1"), 0.0, 1e-6);
+    ASSERT_DOUBLE_EQ(get_desc_double("[CH3]", "Kappa2"), 0.0, 1e-6);
+    ASSERT_DOUBLE_EQ(get_desc_double("[CH3]", "Kappa3"), 0.0, 1e-6);
+    ASSERT_DOUBLE_EQ(get_desc_double("[CH3]", "MaxPartialCharge"), -0.068262, 1e-4);
+
+    ASSERT_EQ(get_desc_int("[CH3-]", "SP3CarbonCount"), 1);
+    ASSERT_EQ(get_desc_int("[CH3-]", "SP2CarbonCount"), 0);
+    ASSERT_DOUBLE_EQ(get_desc_double("[CH3-]", "HallKierAlpha"), 0.0, 1e-6);
+
+    ASSERT_EQ(get_desc_int("C[S+](C)[CH2-]", "SP3CarbonCount"), 3);
+    ASSERT_EQ(get_desc_int("C[S+](C)[CH2-]", "SP2CarbonCount"), 0);
+    ASSERT_DOUBLE_EQ(get_desc_double("C[S+](C)[CH2-]", "HallKierAlpha"), 0.35, 1e-6);
+
+    ASSERT_EQ(get_desc_int("C[P+](C)(C)[CH2-]", "SP3CarbonCount"), 4);
+    ASSERT_EQ(get_desc_int("C[P+](C)(C)[CH2-]", "SP2CarbonCount"), 0);
+    ASSERT_DOUBLE_EQ(get_desc_double("C[P+](C)(C)[CH2-]", "HallKierAlpha"), 0.43, 1e-6);
+
+    /* Carbocations and conjugated carbanions must be sp2 */
+    ASSERT_EQ(get_desc_int("[CH3+]", "SP2CarbonCount"), 1);
+    ASSERT_EQ(get_desc_int("[CH2+]", "SP2CarbonCount"), 1);
+    ASSERT_DOUBLE_EQ(get_desc_double("[CH2+]", "HallKierAlpha"), -0.13, 1e-6);
+    ASSERT_EQ(get_desc_int("C=C[CH2-]", "SP2CarbonCount"), 3);
+    ASSERT_EQ(get_desc_int("CC(=O)[CH2-]", "SP2CarbonCount"), 2);
+    ASSERT_EQ(get_desc_int("c1ccccc1[CH2-]", "SP2CarbonCount"), 7);
+
+    /* Boron ions */
+    ASSERT_DOUBLE_EQ(get_desc_double("B(C)(C)C", "Sp2Fraction"), 0.25, 1e-6);
+    ASSERT_DOUBLE_EQ(get_desc_double("[BH4-]", "Sp3Fraction"), 1.0, 1e-6);
+    ASSERT_DOUBLE_EQ(get_desc_double("[BH3-]", "Sp3Fraction"), 1.0, 1e-6);
+    ASSERT_DOUBLE_EQ(get_desc_double("[BH2+]", "SpFraction"), 1.0, 1e-6);
+
+    tests_passed++;
+}
+
+/* Formulae of the free amino acids. The SMILES column omits the first
+ * N and the final O so that two residues can share an amide bond.
+ * The last three counts refer only to side chains. */
+typedef struct {
+    char code;
+    const char* body;
+    int c, h, n, o, s, aromatic_rings, acids, amides;
+} amino_acid_t;
+
+TEST(amino_acid_and_dipeptide_balances) {
+    static const amino_acid_t aa[] = {
+        {'A', "C(C)C(=O)",              3,  7, 1, 2, 0, 0, 0, 0},
+        {'R', "C(CCCNC(=N)N)C(=O)",     6, 14, 4, 2, 0, 0, 0, 0},
+        {'N', "C(CC(=O)N)C(=O)",        4,  8, 2, 3, 0, 0, 0, 1},
+        {'D', "C(CC(=O)O)C(=O)",        4,  7, 1, 4, 0, 0, 1, 0},
+        {'C', "C(CS)C(=O)",             3,  7, 1, 2, 1, 0, 0, 0},
+        {'Q', "C(CCC(=O)N)C(=O)",       5, 10, 2, 3, 0, 0, 0, 1},
+        {'E', "C(CCC(=O)O)C(=O)",       5,  9, 1, 4, 0, 0, 1, 0},
+        {'G', "CC(=O)",                 2,  5, 1, 2, 0, 0, 0, 0},
+        {'H', "C(Cc1cnc[nH]1)C(=O)",    6,  9, 3, 2, 0, 1, 0, 0},
+        {'I', "C(C(C)CC)C(=O)",         6, 13, 1, 2, 0, 0, 0, 0},
+        {'L', "C(CC(C)C)C(=O)",         6, 13, 1, 2, 0, 0, 0, 0},
+        {'K', "C(CCCCN)C(=O)",          6, 14, 2, 2, 0, 0, 0, 0},
+        {'M', "C(CCSC)C(=O)",           5, 11, 1, 2, 1, 0, 0, 0},
+        {'F', "C(Cc1ccccc1)C(=O)",      9, 11, 1, 2, 0, 1, 0, 0},
+        {'P', "1CCCC1C(=O)",            5,  9, 1, 2, 0, 0, 0, 0},
+        {'S', "C(CO)C(=O)",             3,  7, 1, 3, 0, 0, 0, 0},
+        {'T', "C(C(O)C)C(=O)",          4,  9, 1, 3, 0, 0, 0, 0},
+        {'W', "C(Cc1c[nH]c2ccccc12)C(=O)", 11, 12, 2, 2, 0, 2, 0, 0},
+        {'Y', "C(Cc1ccc(O)cc1)C(=O)",   9, 11, 1, 3, 0, 1, 0, 0},
+        {'V', "C(C(C)C)C(=O)",          5, 11, 1, 2, 0, 0, 0, 0},
+    };
+    const char* names[] = {
+        "CarbonCount", "HydrogenCount", "NitrogenCount", "OxygenCount", "SulfurCount",
+        "HeavyAtomCount", "TotalBondCount", "RingCount", "AromaticRingCount",
+        "AmideCount", "AmideNHCount", "CarboxylCount", "AcidicOxygenCount", "NetCharge",
+        "FormalChargeCount", "NumValenceElectrons", "UnsaturationCount",
+        "MolecularWeight", "HeavyAtomMolWt", "ExactMass"
+    };
+    enum { NAMES = sizeof(names)/sizeof(*names), RESIDUES = sizeof(aa)/sizeof(*aa) };
+    const amino_acid_t empty = {.body = ""};
+    for (int i = 0; i < RESIDUES; i++) {
+        for (int j = -1; j < RESIDUES; j++) {
+            const amino_acid_t* a = &aa[i];
+            const amino_acid_t* b = j < 0 ? &empty : &aa[j];
+            int link = j >= 0;
+            /* Forming one peptide bond removes one H2O. The two
+             * terminal proton transfers are independent of side chains. */
+            int c = a->c + b->c, h0 = a->h + b->h - 2*link;
+            int n = a->n + b->n, o = a->o + b->o - link, s = a->s + b->s;
+            int heavy = c+n+o+s, aromatic = a->aromatic_rings + b->aromatic_rings;
+            int rings = aromatic + (a->code == 'P') + (b->code == 'P');
+            int amides = a->amides + b->amides + link, acids = 1 + a->acids + b->acids;
+            double mass = 12.011*c + 14.007*n + 15.999*o + 32.067*s;
+            for (int state = 0; state < 4; state++) {
+                int plus = state & 1, minus = state >> 1;
+                int charge = plus - minus, h = h0 + charge;
+                char smiles[128], error[128];
+                const char* start = plus ? (a->code == 'P' ? "[NH2+]" : "[NH3+]") : "N";
+                int used = snprintf(smiles, sizeof(smiles), "%s%s%s%s%s", start, a->body,
+                                    link ? "N" : "", b->body, minus ? "[O-]" : "O");
+                ASSERT_TRUE(used > 0 && (size_t)used < sizeof(smiles));
+                molecule_t* mol = smiles_to_molecule(smiles, error, sizeof(error));
+                ASSERT_NOT_NULL(mol);
+                descriptor_value_t values[NAMES];
+                cchem_status_t status = descriptors_compute_batch(mol, names, NAMES, values);
+                molecule_free(mol);
+                ASSERT_EQ(status, CCHEM_OK);
+                double expected[] = {
+                    c, h, n, o, s, heavy, heavy - 1 + rings, rings, aromatic,
+                    amides, amides - (b->code == 'P'), acids - minus, acids, charge,
+                    plus + minus, 4*c + h + 5*n + 6*(o+s) - charge, 1 + c + (n-h0)/2,
+                    mass + 1.008*h, mass,
+                    12*c + 1.007825032*h + 14.003074*n + 15.99491462*o + 31.972071*s
+                    - 0.000548579909*charge
+                };
+                _Static_assert(sizeof(expected)/sizeof(*expected) == NAMES, "descriptor panel");
+                for (int k = 0; k < NAMES; k++) {
+                    bool real = descriptor_get(names[k])->value_type == DESC_VALUE_DOUBLE;
+                    double got = real ? values[k].d : (double)values[k].i;
+                    if (!isfinite(got) || fabs(got - expected[k]) > (real ? 1e-10 : 0)) {
+                        printf("FAILED: %s %s %.12g, expected %.12g\n", smiles, names[k], got, expected[k]);
+                        tests_failed++;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    tests_passed++;
+}
+
+TEST(oxo_groups_and_formal_charges) {
+    /* Sulfolane, including the charge-separated form in FreeSolv. */
+    const char* forms[] = {"C1CCS(C1)(=O)=O", "C1CC[S+](C1)(=O)[O-]",
+                           "C1CC[S+2](C1)([O-])[O-]"};
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ(get_desc_int(forms[i], "SulfoneCount"), 1);
+        ASSERT_EQ(get_desc_int(forms[i], "SulfoxideCount"), 0);
+        ASSERT_EQ(get_desc_int(forms[i], "AcidicOxygenCount"), 0);
+        ASSERT_EQ(get_desc_int(forms[i], "HBondAcceptorCount"), 2);
+        ASSERT_EQ(get_desc_int(forms[i], "NetCharge"), 0);
+        ASSERT_EQ(get_desc_int(forms[i], "FormalChargeCount"), i ? 1+i : 0);
+        ASSERT_EQ(get_desc_int(forms[i], "DoubleBondCount"), 2-i);
+        ASSERT_DOUBLE_EQ(get_desc_double(forms[i], "ExactMass"),
+                         get_desc_double(forms[0], "ExactMass"), 0);
+    }
+    ASSERT_EQ(get_desc_int("C[S+2]([O-])([O-])N", "SulfonamideCount"), 1);
+    ASSERT_EQ(get_desc_int("C[S+2]([O-])([O-])N", "HBondAcceptorCount"), 2);
+    ASSERT_EQ(get_desc_int("NS(=O)[O-]", "AmideNHCount"), 0);
+    ASSERT_EQ(get_desc_int("CS(=O)[O-]", "AcidicOxygenCount"), 1);
+    ASSERT_EQ(get_desc_int("O[P+]([O-])(O)O", "HBondAcceptorCount"), 1);
+    ASSERT_EQ(get_desc_int("O[P+]([O-])(O)O", "AcidicOxygenCount"), 3);
+    ASSERT_EQ(get_desc_int("O[P+]([O-])(O)[O-]", "HBondAcceptorCount"), 2);
+    ASSERT_EQ(get_desc_int("O[P+]([O-])(O)[O-]", "StronglyAcidicCount"), 2);
+    ASSERT_EQ(get_desc_int("O[P+]([O-])(O)[O-]", "PhosphateCount"), 1);
+    ASSERT_EQ(get_desc_int("CP(O)(O)O", "PhosphonateCount"), 0);
+    ASSERT_EQ(get_desc_int("NS(=O)(=O)N", "TotalAcidicFunctions"), 2);
+    ASSERT_EQ(get_desc_int("CS(=O)(=O)NS(=O)(=O)C", "TotalAcidicFunctions"), 1);
+    ASSERT_EQ(get_desc_int("COC(=O)O", "TotalAcidicFunctions"), 1);
+    ASSERT_EQ(get_desc_int("C[O+]=C(O)C", "TotalAcidicFunctions"), 0);
+    ASSERT_EQ(get_desc_int("CN=[N+]=[N-]", "SuperBasicCount"), 0);
+    ASSERT_EQ(get_desc_int("C[N-][N+]#N", "SuperBasicCount"), 0);
+    ASSERT_EQ(get_desc_int("[C-]#[O+]", "SuperBasicCount"), 0);
+    ASSERT_EQ(get_desc_int("C[O-].[Na+]", "SuperBasicCount"), 1);
+    ASSERT_EQ(get_desc_int("[NH2-]", "SuperBasicCount"), 1);
+    tests_passed++;
+}
+
+TEST(stereocenters_phosphorus_arsenic) {
+    /* 2-coordinate and planar 3-coordinate P/As are not tetrahedral stereocenters */
+    ASSERT_EQ(get_desc_int("C=P", "StereocenterCount"), 0);
+    ASSERT_EQ(get_desc_int("C=[AsH]", "StereocenterCount"), 0);
+    ASSERT_EQ(get_desc_int("CP(=O)=O", "StereocenterCount"), 0);
+
+    /* Pyramidal phosphines/arsines and asymmetric phosphates are stereocenters */
+    ASSERT_EQ(get_desc_int("CP(CC)CCC", "StereocenterCount"), 1);
+    ASSERT_EQ(get_desc_int("C[As](CC)CCC", "StereocenterCount"), 1);
+    ASSERT_EQ(get_desc_int("O=P(O)(OC)OCC", "StereocenterCount"), 1);
+
+    /* A bond-order drawing cannot distinguish equivalent terminal O.
+     * Protonation and isotope labels can distinguish those ligands. */
+    ASSERT_EQ(get_desc_int("COP(=O)([O-])OCC", "StereocenterCount"), 0);
+    ASSERT_EQ(get_desc_int("CP(=O)([18O-])CC", "StereocenterCount"), 1);
+    ASSERT_EQ(get_desc_int("C[S+](=O)([O-])CC", "StereocenterCount"), 0);
+    ASSERT_EQ(get_desc_int("C[S+](=O)([18O-])CC", "StereocenterCount"), 1);
+    ASSERT_EQ(get_desc_int("CS(=O)CC", "StereocenterCount"), 1);
+    ASSERT_EQ(get_desc_int("CS(=O)[O-]", "StereocenterCount"), 0);
+    ASSERT_EQ(get_desc_int("OC(CS(=O)(=O)N)C[S+](=O)([O-])N", "StereocenterCount"), 0);
+    ASSERT_EQ(get_desc_int("OC(CS(=O)(=O)N)C[S+](=O)([18O-])N", "StereocenterCount"), 2);
+
+    tests_passed++;
+}
+
+TEST(eta_charged_carbon_saturation) {
+    ASSERT_DOUBLE_EQ(get_desc_double("[CH2+]", "ETA_Epsilon_4"), 0.4, 1e-6);
+    ASSERT_DOUBLE_EQ(get_desc_double("[cH+]1cccccc1", "ETA_Epsilon_4"), 0.44, 1e-6);
+
+    tests_passed++;
+}
+
+TEST(empty_molecule_all_descriptors) {
+    molecule_t* mol = molecule_create();
+    ASSERT_NOT_NULL(mol);
+
+    const char* names[MAX_DESCRIPTORS];
+    descriptor_value_t values[MAX_DESCRIPTORS];
+    int total = descriptor_count();
+    int computed = descriptors_compute_all(mol, names, values, MAX_DESCRIPTORS);
+    ASSERT_EQ(computed, total);
+
+    for (int i = 0; i < computed; i++) {
+        const descriptor_def_t* def = descriptor_get(names[i]);
+        ASSERT_NOT_NULL(def);
+        if (def->value_type == DESC_VALUE_DOUBLE) {
+            ASSERT_TRUE(!isinf(values[i].d));
+        }
+    }
+
+    descriptor_value_t v = {0};
+    ASSERT_EQ(descriptor_compute(mol, "ChiRange", &v), CCHEM_OK);
+    ASSERT_DOUBLE_EQ(v.d, 0.0, 1e-9);
+    ASSERT_EQ(descriptor_compute(mol, "DielectricSaturation", &v), CCHEM_OK);
+    ASSERT_DOUBLE_EQ(v.d, 0.0, 1e-9);
+    ASSERT_EQ(descriptor_compute(mol, "HydrophobicSurfaceDensity", &v), CCHEM_OK);
+    ASSERT_DOUBLE_EQ(v.d, 0.0, 1e-9);
+    ASSERT_EQ(descriptor_compute(mol, "RigidityPenalty", &v), CCHEM_OK);
+    ASSERT_DOUBLE_EQ(v.d, 0.0, 1e-9);
+    ASSERT_EQ(descriptor_compute(mol, "MeanPolarizability", &v), CCHEM_OK);
+    ASSERT_DOUBLE_EQ(v.d, 0.0, 1e-9);
+
+    molecule_free(mol);
     tests_passed++;
 }
 
@@ -803,6 +1035,15 @@ int main(void) {
     printf("\nComprehensive Molecule Tests:\n");
     RUN_TEST(caffeine_comprehensive);
     RUN_TEST(aspirin_comprehensive);
+
+    /* Edge-Case Reliability & Accuracy Tests */
+    printf("\nEdge-Case Reliability & Accuracy Tests:\n");
+    RUN_TEST(hybridization_radicals_and_ions);
+    RUN_TEST(amino_acid_and_dipeptide_balances);
+    RUN_TEST(oxo_groups_and_formal_charges);
+    RUN_TEST(stereocenters_phosphorus_arsenic);
+    RUN_TEST(eta_charged_carbon_saturation);
+    RUN_TEST(empty_molecule_all_descriptors);
 
     /* Summary */
     printf("\n");

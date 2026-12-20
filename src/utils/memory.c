@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cchem/utils/memory.h"
-#include "cchem/canonicalizer/molecule.h"
+#include "../canonicalizer/environment.h"
 
 /* ============================================================================
  * Arena Allocator Implementation
@@ -58,24 +58,13 @@ arena_t* arena_get_thread_local(void) {
 bool mol_soa_init(mol_soa_t* soa, const molecule_t* mol, arena_t* arena) {
     if (!soa || !mol || !arena) return false;
 
+    memset(soa, 0, sizeof(*soa));
     int n = mol->num_atoms;
     soa->num_atoms = n;
     soa->num_bonds = mol->num_bonds;
     soa->num_rings = mol->num_rings;
 
-    if (n == 0) {
-        /* Empty molecule */
-        soa->elements = NULL;
-        soa->charges = NULL;
-        soa->num_neighbors = NULL;
-        soa->implicit_h = NULL;
-        soa->ring_count = NULL;
-        soa->aromatic = NULL;
-        soa->is_heavy = NULL;
-        soa->num_heavy_atoms = 0;
-        memset(&soa->count_C, 0, sizeof(int) * 20);  /* Zero all counts */
-        return true;
-    }
+    if (!n) return true;
 
     /* Allocate all arrays from arena (single allocation block, aligned) */
     size_t elem_size = n * sizeof(element_t);
@@ -95,23 +84,6 @@ bool mol_soa_init(mol_soa_t* soa, const molecule_t* mol, arena_t* arena) {
         return false;  /* Arena out of memory */
     }
 
-    /* Initialize counters */
-    soa->count_C = 0;
-    soa->count_N = 0;
-    soa->count_O = 0;
-    soa->count_S = 0;
-    soa->count_F = 0;
-    soa->count_Cl = 0;
-    soa->count_Br = 0;
-    soa->count_I = 0;
-    soa->count_P = 0;
-    soa->count_H = 0;
-    soa->count_aromatic = 0;
-    soa->count_in_ring = 0;
-    soa->num_heavy_atoms = 0;
-    soa->total_charge = 0;
-    soa->total_implicit_h = 0;
-
     /* Copy data from AoS to SoA with counting in single pass */
     for (int i = 0; i < n; i++) {
         const atom_t* atom = &mol->atoms[i];
@@ -124,7 +96,7 @@ bool mol_soa_init(mol_soa_t* soa, const molecule_t* mol, arena_t* arena) {
         soa->ring_count[i] = (uint8_t)atom->ring_count;
         soa->aromatic[i] = atom->aromatic ? 1 : 0;
 
-        bool is_heavy = (elem != ELEM_H);
+        bool is_heavy = element_is_heavy(elem);
         soa->is_heavy[i] = is_heavy ? 1 : 0;
 
         /* Update counters */
@@ -159,36 +131,16 @@ bool mol_soa_init(mol_soa_t* soa, const molecule_t* mol, arena_t* arena) {
         }
     }
 
-    /* Count bond types */
-    soa->count_single_bonds = 0;
-    soa->count_double_bonds = 0;
-    soa->count_triple_bonds = 0;
-    soa->count_aromatic_bonds = 0;
-    soa->count_rotatable_bonds = 0;
-
     for (int i = 0; i < mol->num_bonds; i++) {
-        const bond_t* bond = &mol->bonds[i];
-
-        switch (bond->type) {
+        switch (heavy_bond_type(mol, &mol->bonds[i])) {
             case BOND_SINGLE:   soa->count_single_bonds++; break;
             case BOND_DOUBLE:   soa->count_double_bonds++; break;
             case BOND_TRIPLE:   soa->count_triple_bonds++; break;
             case BOND_AROMATIC: soa->count_aromatic_bonds++; break;
             default: break;
         }
-
-        /* Count rotatable bonds (single, non-ring, between heavy atoms) */
-        if (bond->type == BOND_SINGLE && !bond->in_ring) {
-            int a1 = bond->atom1;
-            int a2 = bond->atom2;
-            if (mol->atoms[a1].element != ELEM_H &&
-                mol->atoms[a2].element != ELEM_H &&
-                mol->atoms[a1].num_neighbors > 1 &&
-                mol->atoms[a2].num_neighbors > 1) {
-                soa->count_rotatable_bonds++;
-            }
-        }
     }
+    soa->count_rotatable_bonds = molecule_num_rotatable_bonds(mol);
 
     return true;
 }

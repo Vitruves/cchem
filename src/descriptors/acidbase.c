@@ -1,1432 +1,317 @@
-/**
- * @file acidbase.c
- * @brief Acid-base functional group descriptors with pKa-based classification
- *
- * This module provides descriptors for counting acidic and basic functional groups
- * classified by their approximate pKa ranges:
- *
- * ACIDIC GROUPS:
- * - SuperAcidicCount:       pKa < -1   (middle: -3)   - Sulfonic acids, superacids
- * - StronglyAcidicCount:    pKa -1 to 1 (middle: 0)   - Phosphoric, polyhaloacetic acids
- * - ModeratelyAcidicCount:  pKa 1 to 5  (middle: 3)   - Carboxylic acids, tetrazoles
- * - WeaklyAcidicCount:      pKa 5 to 14 (middle: 9.5) - Phenols, thiols, sulfonamides
- *
- * BASIC GROUPS:
- * - SuperBasicCount:        conj. pKa > 15 (middle: 17)  - Alkoxides, amide anions
- * - StronglyBasicCount:     conj. pKa 10-14 (middle: 12) - Aliphatic amines, guanidines
- * - ModeratelyBasicCount:   conj. pKa 5-10  (middle: 7.5) - Pyridines, imidazoles
- * - WeaklyBasicCount:       conj. pKa 0-5   (middle: 2.5) - Anilines, amides, ethers
- *
- * Aggregate descriptors:
- * - TotalAcidicFunctions:   Sum of all acidic groups
- * - TotalBasicFunctions:    Sum of all basic groups
- * - MeanAcidicPotential:    Weighted mean pKa of acidic groups
- * - MeanBasicPotential:     Weighted mean pKa of basic groups
- */
+/* Functional-group classes for the cchem descriptor profile. The two
+ * weighted means summarize nominal bins, not molecular pKa predictions.
+ * Count an acid at the group bearing its labile H. Classify a neutral
+ * basic site at nitrogen, and anionic bases in a separate bin. */
+#include "chemistry.h"
+#include "cache.h"
 
-#include <string.h>
-#include <math.h>
-#include "cchem/utils/descriptors.h"
-#include "cchem/canonicalizer/molecule.h"
-#include "cchem/canonicalizer/atom.h"
-#include "cchem/canonicalizer/bond.h"
+typedef enum { NONE, STRONG, MODERATE, WEAK } base_class_t;
 
-/* pKa midpoints for each category */
-#define PKA_SUPER_ACIDIC_MID    -3.0
-#define PKA_STRONG_ACIDIC_MID    0.0
-#define PKA_MODERATE_ACIDIC_MID  3.0
-#define PKA_WEAK_ACIDIC_MID      9.5
-
-#define PKA_SUPER_BASIC_MID     17.0
-#define PKA_STRONG_BASIC_MID    12.0
-#define PKA_MODERATE_BASIC_MID   7.5
-#define PKA_WEAK_BASIC_MID       2.5
-
-/* ============================================================================
- * Helper Functions
- * ============================================================================ */
-
-/* Count heavy (non-H) neighbors */
-static int count_heavy_neighbors(const molecule_t* mol, const atom_t* atom) {
+static int neighbors(const molecule_t* mol, const atom_t* a, element_t e, int order) {
     int count = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element != ELEM_H) {
+    for (int k = 0; k < a->num_neighbors; k++) {
+        const atom_t* b = &mol->atoms[a->neighbors[k]];
+        if (b->element == e && (!order || bond_get_order(&mol->bonds[a->neighbor_bonds[k]]) == order))
             count++;
-        }
     }
     return count;
 }
 
-/* Get total H count (implicit + explicit) */
-static int get_total_h(const molecule_t* mol, const atom_t* atom) {
-    int h = atom->implicit_h_count;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element == ELEM_H) {
-            h++;
-        }
-    }
-    return h;
-}
-
-/* Check if atom has double bond to specific element */
-static bool has_double_bond_to(const molecule_t* mol, const atom_t* atom, element_t elem) {
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        int bond_idx = atom->neighbor_bonds[i];
-        if (mol->bonds[bond_idx].type == BOND_DOUBLE) {
-            if (mol->atoms[atom->neighbors[i]].element == elem) {
-                return true;
-            }
-        }
-    }
+static bool contains(const ring_t* r, int atom) {
+    for (int k = 0; k < r->size; k++)
+        if (r->atoms[k] == atom) return true;
     return false;
 }
 
-/* Check if atom has triple bond to specific element */
-static bool has_triple_bond_to(const molecule_t* mol, const atom_t* atom, element_t elem) {
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        int bond_idx = atom->neighbor_bonds[i];
-        if (mol->bonds[bond_idx].type == BOND_TRIPLE) {
-            if (mol->atoms[atom->neighbors[i]].element == elem) {
-                return true;
+/* Largest number of nitrogens in any aromatic ring containing this atom. */
+static int ring_nitrogens(const molecule_t* mol, const atom_t* a, int size, bool* in_size) {
+    int maximum = 0;
+    *in_size = false;
+    for (int i = 0; i < mol->num_rings; i++) {
+        const ring_t* r = &mol->rings[i];
+        if (!r->aromatic || !contains(r, a->index)) continue;
+        *in_size |= r->size == size;
+        int n = 0;
+        for (int k = 0; k < r->size; k++) n += mol->atoms[r->atoms[k]].element == ELEM_N;
+        if (n > maximum) maximum = n;
+    }
+    return maximum;
+}
+
+static bool electron_withdrawing(const molecule_t* mol, const atom_t* a) {
+    if (a->element == ELEM_C)
+        return has_double_bond_to(mol, a, ELEM_O) || neighbors(mol, a, ELEM_N, 3);
+    if (a->element == ELEM_S) return is_sulfonyl_sulfur(mol, a->index);
+    return nitro_nitrogen(mol, a);
+}
+
+/* Phenol bins use a coarse substituent score. Carbonyl and F contribute
+ * one point. Nitro, nitrile, sulfonyl and trifluoromethyl contribute two. */
+static int phenol_score(const molecule_t* mol, const atom_t* carbon) {
+    int score = 0;
+    for (int i = 0; i < mol->num_rings; i++) {
+        const ring_t* r = &mol->rings[i];
+        if (!r->aromatic || !contains(r, carbon->index)) continue;
+        for (int k = 0; k < r->size; k++) {
+            const atom_t* a = &mol->atoms[r->atoms[k]];
+            for (int j = 0; j < a->num_neighbors; j++) {
+                const atom_t* b = &mol->atoms[a->neighbors[j]];
+                if (contains(r, b->index)) continue;
+                if (b->element == ELEM_F || (b->element == ELEM_C && has_double_bond_to(mol, b, ELEM_O)))
+                    score++;
+                else if (electron_withdrawing(mol, b) ||
+                         (b->element == ELEM_C && neighbors(mol, b, ELEM_F, 0) >= 3))
+                    score += 2;
             }
         }
     }
+    return score;
+}
+
+static void carbon_acids(const molecule_t* mol, const atom_t* a, descriptor_value_t* out) {
+    if (a->aromatic) return;
+    if (has_double_bond_to(mol, a, ELEM_O) && hydroxyl_neighbors(mol, a)) {
+        bool activated = false, protonated_ester = false;
+        for (int k = 0; k < a->num_neighbors; k++) {
+            const atom_t* b = &mol->atoms[a->neighbors[k]];
+            /* A neutral carbonate half-ester retains an acidic OH.
+             * A bridging oxonium can instead draw a protonated ester. */
+            if (b->element == ELEM_O && b->charge > 0 && heavy_degree(mol, b) == 2)
+                protonated_ester = true;
+            if (b->element != ELEM_C) continue;
+            int halogens = neighbors(mol, b, ELEM_F, 0) + neighbors(mol, b, ELEM_Cl, 0)
+                         + neighbors(mol, b, ELEM_Br, 0) + neighbors(mol, b, ELEM_I, 0);
+            activated |= halogens >= 2 || has_double_bond_to(mol, b, ELEM_O);
+        }
+        if (!protonated_ester) out[activated ? 1 : 2].i++;
+    }
+    if (attached_h(mol, a)) {
+        int withdrawing = 0;
+        for (int k = 0; k < a->num_neighbors; k++)
+            withdrawing += electron_withdrawing(mol, &mol->atoms[a->neighbors[k]]);
+        if (withdrawing >= 2) out[3].i++;
+    }
+}
+
+static void nitrogen_acids(const molecule_t* mol, const atom_t* a, descriptor_value_t* out) {
+    bool nh = attached_h(mol, a) > 0;
+    if (a->aromatic) {
+        if (!nh) return;
+        bool five;
+        int n = ring_nitrogens(mol, a, 5, &five);
+        if (n < 4) out[3].i++;
+        else if (five) out[2].i++;
+        return;
+    }
+    int carbonyls = 0;
+    bool sulfonamide = false;
+    for (int k = 0; k < a->num_neighbors; k++) {
+        const atom_t* b = &mol->atoms[a->neighbors[k]];
+        if (b->element == ELEM_C && has_double_bond_to(mol, b, ELEM_O)) carbonyls++;
+        if (is_sulfonyl_sulfur(mol, a->neighbors[k]) &&
+            bond_get_order(&mol->bonds[a->neighbor_bonds[k]]) == 1) sulfonamide = true;
+    }
+    /* Count the N-H site. Two sulfonyl groups can share one nitrogen,
+     * and a sulfamide has two nitrogens on one sulfur. */
+    if (nh && carbonyls >= 2) out[a->ring_count ? 2 : 3].i++;
+    else if (nh && !a->charge && sulfonamide) out[3].i++;
+    /* The proton of a hydroxamic acid or oxime is on O. Requiring
+     * an N-H here would drop ketoximes and N-substituted hydroxamates. */
+    if (hydroxyl_neighbors(mol, a) && (carbonyls || has_double_bond_to(mol, a, ELEM_C))) out[3].i++;
+}
+
+static void acidic_groups(const molecule_t* mol, const atom_t* a, descriptor_value_t* out) {
+    switch (a->element) {
+        case ELEM_C: carbon_acids(mol, a, out); break;
+        case ELEM_N: nitrogen_acids(mol, a, out); break;
+        case ELEM_P:
+            if (oxo_groups(mol, a).count) out[1].i += hydroxyl_neighbors(mol, a);
+            break;
+        case ELEM_B:
+            if (hydroxyl_neighbors(mol, a) >= 2) out[3].i++;
+            break;
+        case ELEM_O:
+            if (!hydroxyl_site(mol, a)) break;
+            for (int k = 0; k < a->num_neighbors; k++) {
+                const atom_t* b = &mol->atoms[a->neighbors[k]];
+                if (b->element != ELEM_C || !b->aromatic) continue;
+                int score = phenol_score(mol, b);
+                out[score >= 6 ? 1 : score >= 2 ? 2 : 3].i++;
+            }
+            break;
+        case ELEM_S: {
+            int oxo = oxo_groups(mol, a).count;
+            if (oxo && hydroxyl_neighbors(mol, a)) out[oxo >= 2 ? 0 : 1].i++;
+            if (thiol_site(mol, a)) out[3].i++;
+            break;
+        }
+        default: break;
+    }
+}
+
+static bool only_alkyl_or_h(const molecule_t* mol, const atom_t* a) {
+    for (int j = 0; j < a->num_neighbors; j++) {
+        const atom_t* x = &mol->atoms[a->neighbors[j]];
+        if (x->element == ELEM_H) continue;
+        if (x->element != ELEM_C || x->aromatic || atom_get_degree(x) != 4 ||
+            bond_get_order(&mol->bonds[a->neighbor_bonds[j]]) != 1) return false;
+    }
+    return true;
+}
+
+/* Restrict the anionic bin to carbanions, alkoxides and NH2-/alkyl
+ * amide bases. Local charge separation in CO, isocyanides, diazo and
+ * azide groups does not supply an independent strongly basic site. */
+static bool superbase(const molecule_t* mol, const atom_t* a) {
+    if (a->charge != -1) return false;
+    for (int j = 0; j < a->num_neighbors; j++)
+        if (mol->atoms[a->neighbors[j]].charge > 0) return false;
+    if (a->element == ELEM_C) return !neighbors(mol, a, ELEM_N, 3);
+    if (a->element == ELEM_N) return atom_get_degree(a) == 2 && only_alkyl_or_h(mol, a);
+    if (a->element == ELEM_O)
+        return atom_get_degree(a) == 1 && heavy_degree(mol, a) == 1 && only_alkyl_or_h(mol, a);
     return false;
 }
 
-/* Count double bonds to specific element */
-static int count_double_bonds_to(const molecule_t* mol, const atom_t* atom, element_t elem) {
-    int count = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        int bond_idx = atom->neighbor_bonds[i];
-        if (mol->bonds[bond_idx].type == BOND_DOUBLE) {
-            if (mol->atoms[atom->neighbors[i]].element == elem) {
-                count++;
-            }
-        }
-    }
-    return count;
-}
-
-/* Get neighbor of specific element */
-static const atom_t* get_neighbor_of_element(const molecule_t* mol, const atom_t* atom, element_t elem) {
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element == elem) {
-            return &mol->atoms[atom->neighbors[i]];
-        }
+/* A trigonal carbon excludes cumulenes such as N=C=N and N=C=O.
+ * In N=C-N and N=C(-N)-N the imino N locates the one basic group.
+ * The amino nitrogens share its conjugated system. */
+static const atom_t* imino_carbon(const molecule_t* mol, const atom_t* n) {
+    if (atom_get_degree(n) != 2 + n->charge) return NULL;
+    for (int j = 0; j < n->num_neighbors; j++) {
+        const atom_t* c = &mol->atoms[n->neighbors[j]];
+        if (c->element == ELEM_C && atom_get_degree(c) == 3 &&
+            mol->bonds[n->neighbor_bonds[j]].type == BOND_DOUBLE) return c;
     }
     return NULL;
 }
 
-/* Count neighbors of specific element */
-static int count_neighbors_of_element(const molecule_t* mol, const atom_t* atom, element_t elem) {
-    int count = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element == elem) {
-            count++;
-        }
-    }
-    return count;
+bool alkyl_or_amidine_nitrogen(const molecule_t* mol, const atom_t* a) {
+    if (a->element != ELEM_N || a->aromatic || (a->charge != 0 && a->charge != 1))
+        return false;
+    if (a->charge && pharmacophore_polarity(mol, a) <= 0) return false;
+    const atom_t* c = imino_carbon(mol, a);
+    if (c) return neighbors(mol, c, ELEM_N, 1) && (a->charge || hbond_acceptor(mol, a));
+
+    /* Alkyl amines and their conjugate acids. A permanent quaternary
+     * center has no proton to lose. */
+    if (atom_get_degree(a) != 3 + a->charge || !heavy_degree(mol, a) ||
+        (a->charge && !attached_h(mol, a))) return false;
+    return only_alkyl_or_h(mol, a);
 }
 
-/* Count halogens bonded to atom */
-static int count_bonded_halogens(const molecule_t* mol, const atom_t* atom) {
-    int count = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        element_t e = mol->atoms[atom->neighbors[i]].element;
-        if (e == ELEM_F || e == ELEM_Cl || e == ELEM_Br || e == ELEM_I) {
-            count++;
-        }
-    }
-    return count;
+bool cationic_nitrogen_site(const molecule_t* mol, const atom_t* a) {
+    if (a->element != ELEM_N) return false;
+    if (a->charge) return pharmacophore_polarity(mol, a) > 0;
+    return alkyl_or_amidine_nitrogen(mol, a);
 }
 
-/* Count fluorines bonded to atom (strongest EWG) */
-static int count_bonded_fluorines(const molecule_t* mol, const atom_t* atom) {
-    int count = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element == ELEM_F) {
-            count++;
+static base_class_t basic_nitrogen(const molecule_t* mol, const atom_t* a) {
+    if (a->element != ELEM_N || a->charge) return NONE;
+    if (a->aromatic) {
+        if (!hbond_acceptor(mol, a)) return NONE;
+        bool six;
+        int n = ring_nitrogens(mol, a, 6, &six);
+        if (n >= 4) return NONE;
+        if (n >= 3 || (n > 1 && six)) return WEAK;
+        for (int j = 0; j < a->num_neighbors; j++) {
+            const atom_t* adj = &mol->atoms[a->neighbors[j]];
+            if (adj->element == ELEM_N && adj->aromatic) return WEAK;
         }
+        return MODERATE;
     }
-    return count;
-}
-
-/* Check if atom is in aromatic ring of given size */
-static bool is_in_aromatic_ring_of_size(const molecule_t* mol, int atom_idx, int ring_size) {
-    for (int r = 0; r < mol->num_rings; r++) {
-        const ring_t* ring = &mol->rings[r];
-        if (ring->aromatic && ring->size == ring_size) {
-            for (int j = 0; j < ring->size; j++) {
-                if (ring->atoms[j] == atom_idx) {
-                    return true;
-                }
+    const atom_t* c = imino_carbon(mol, a);
+    if (c) {
+        if (!hbond_acceptor(mol, a)) return NONE;
+        return neighbors(mol, c, ELEM_N, 1) ? STRONG : MODERATE;
+    }
+    if (!amine_degree(mol, a)) return NONE;
+    for (int j = 0; j < a->num_neighbors; j++)
+        if (mol->atoms[a->neighbors[j]].aromatic) return WEAK;
+    /* Morpholine and related six-membered heterocycles. */
+    if (a->ring_count) {
+        for (int j = 0; j < mol->num_rings; j++) {
+            const ring_t* r = &mol->rings[j];
+            if (r->aromatic || r->size != 6) continue;
+            bool here = false, hetero = false;
+            for (int k = 0; k < r->size; k++) {
+                element_t e = mol->atoms[r->atoms[k]].element;
+                here |= r->atoms[k] == a->index;
+                hetero |= e == ELEM_O || e == ELEM_S;
             }
+            if (here && hetero) return MODERATE;
         }
     }
-    return false;
+    return STRONG;
 }
 
-/* Count nitrogens in the same aromatic ring as given atom */
-static int count_ring_nitrogens(const molecule_t* mol, int atom_idx) {
-    int max_n = 0;
-    for (int r = 0; r < mol->num_rings; r++) {
-        const ring_t* ring = &mol->rings[r];
-        if (!ring->aromatic) continue;
+bool basic_nitrogen_site(const molecule_t* mol, const atom_t* atom) {
+    base_class_t site = basic_nitrogen(mol, atom);
+    return site == STRONG || site == MODERATE;
+}
 
-        bool atom_in_ring = false;
-        int n_count = 0;
-
-        for (int j = 0; j < ring->size; j++) {
-            if (ring->atoms[j] == atom_idx) atom_in_ring = true;
-            if (mol->atoms[ring->atoms[j]].element == ELEM_N) n_count++;
-        }
-
-        if (atom_in_ring && n_count > max_n) {
-            max_n = n_count;
-        }
+static void potential(descriptor_value_t* out, const double* midpoint) {
+    int total = 0;
+    double sum = 0;
+    for (int i = 0; i < 4; i++) {
+        total += (int)out[i].i;
+        sum += out[i].i * midpoint[i];
     }
-    return max_n;
+    out[4].i = total;
+    out[5].d = total ? sum / total : 0;
 }
 
-/* Check if atom is in a ring containing NH nitrogen */
-static bool is_in_ring_with_nh(const molecule_t* mol, int atom_idx) {
-    for (int r = 0; r < mol->num_rings; r++) {
-        const ring_t* ring = &mol->rings[r];
-        if (!ring->aromatic) continue;
-
-        bool atom_in_ring = false;
-        bool has_nh = false;
-
-        for (int j = 0; j < ring->size; j++) {
-            if (ring->atoms[j] == atom_idx) atom_in_ring = true;
-            const atom_t* ra = &mol->atoms[ring->atoms[j]];
-            if (ra->element == ELEM_N && get_total_h(mol, ra) >= 1) {
-                has_nh = true;
-            }
-        }
-
-        if (atom_in_ring && has_nh) return true;
-    }
-    return false;
-}
-
-/* Check if phenol (hydroxyl on aromatic ring) */
-static bool is_phenol(const molecule_t* mol, const atom_t* o_atom) {
-    if (o_atom->element != ELEM_O) return false;
-    if (o_atom->aromatic) return false;
-
-    int h = get_total_h(mol, o_atom);
-    if (h < 1) return false;
-
-    for (int i = 0; i < o_atom->num_neighbors; i++) {
-        const atom_t* neighbor = &mol->atoms[o_atom->neighbors[i]];
-        if (neighbor->element == ELEM_C && neighbor->aromatic) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/* Check if thiophenol (thiol on aromatic ring) */
-static bool is_thiophenol(const molecule_t* mol, const atom_t* s_atom) {
-    if (s_atom->element != ELEM_S) return false;
-    if (s_atom->aromatic) return false;
-
-    int h = get_total_h(mol, s_atom);
-    if (h < 1) return false;
-
-    for (int i = 0; i < s_atom->num_neighbors; i++) {
-        const atom_t* neighbor = &mol->atoms[s_atom->neighbors[i]];
-        if (neighbor->element == ELEM_C && neighbor->aromatic) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/* Count electron-withdrawing groups on aromatic ring */
-static int count_ewg_on_ring(const molecule_t* mol, const atom_t* ring_atom) {
-    int ewg_count = 0;
-
-    for (int r = 0; r < mol->num_rings; r++) {
-        const ring_t* ring = &mol->rings[r];
-        if (!ring->aromatic) continue;
-
-        bool atom_in_ring = false;
-        for (int j = 0; j < ring->size; j++) {
-            if (&mol->atoms[ring->atoms[j]] == ring_atom) {
-                atom_in_ring = true;
-                break;
-            }
-        }
-        if (!atom_in_ring) continue;
-
-        for (int j = 0; j < ring->size; j++) {
-            const atom_t* ra = &mol->atoms[ring->atoms[j]];
-            for (int k = 0; k < ra->num_neighbors; k++) {
-                const atom_t* sub = &mol->atoms[ra->neighbors[k]];
-
-                /* Skip ring atoms */
-                bool sub_in_ring = false;
-                for (int m = 0; m < ring->size; m++) {
-                    if (ring->atoms[m] == ra->neighbors[k]) {
-                        sub_in_ring = true;
-                        break;
-                    }
-                }
-                if (sub_in_ring) continue;
-
-                /* Nitro group: N+ with O */
-                if (sub->element == ELEM_N && sub->charge > 0) {
-                    ewg_count += 2;  /* Strong EWG */
-                }
-                /* Carbonyl */
-                else if (sub->element == ELEM_C && has_double_bond_to(mol, sub, ELEM_O)) {
-                    ewg_count++;
-                }
-                /* Cyano */
-                else if (sub->element == ELEM_C && has_triple_bond_to(mol, sub, ELEM_N)) {
-                    ewg_count += 2;  /* Strong EWG */
-                }
-                /* Sulfonyl */
-                else if (sub->element == ELEM_S && count_double_bonds_to(mol, sub, ELEM_O) >= 2) {
-                    ewg_count += 2;
-                }
-                /* Halogens */
-                else if (sub->element == ELEM_F) {
-                    ewg_count++;  /* F is strong */
-                }
-                else if (sub->element == ELEM_Cl || sub->element == ELEM_Br || sub->element == ELEM_I) {
-                    /* Halogens are weak EWG by induction */
-                }
-                /* Trifluoromethyl */
-                else if (sub->element == ELEM_C) {
-                    int f_count = count_bonded_fluorines(mol, sub);
-                    if (f_count >= 3) ewg_count += 2;
-                }
-            }
-        }
-    }
-    return ewg_count;
-}
-
-/* Count electron-donating groups on aromatic ring */
-static int count_edg_on_ring(const molecule_t* mol, const atom_t* ring_atom) {
-    int edg_count = 0;
-
-    for (int r = 0; r < mol->num_rings; r++) {
-        const ring_t* ring = &mol->rings[r];
-        if (!ring->aromatic) continue;
-
-        bool atom_in_ring = false;
-        for (int j = 0; j < ring->size; j++) {
-            if (&mol->atoms[ring->atoms[j]] == ring_atom) {
-                atom_in_ring = true;
-                break;
-            }
-        }
-        if (!atom_in_ring) continue;
-
-        for (int j = 0; j < ring->size; j++) {
-            const atom_t* ra = &mol->atoms[ring->atoms[j]];
-            for (int k = 0; k < ra->num_neighbors; k++) {
-                const atom_t* sub = &mol->atoms[ra->neighbors[k]];
-
-                /* Skip ring atoms */
-                bool sub_in_ring = false;
-                for (int m = 0; m < ring->size; m++) {
-                    if (ring->atoms[m] == ra->neighbors[k]) {
-                        sub_in_ring = true;
-                        break;
-                    }
-                }
-                if (sub_in_ring) continue;
-
-                /* Amino group: NH2, NHR, NR2 */
-                if (sub->element == ELEM_N && !sub->aromatic && sub->charge == 0) {
-                    if (!has_double_bond_to(mol, sub, ELEM_C) &&
-                        !has_double_bond_to(mol, sub, ELEM_O)) {
-                        edg_count++;
-                    }
-                }
-                /* Alkoxy/hydroxy */
-                else if (sub->element == ELEM_O && !sub->aromatic) {
-                    if (!has_double_bond_to(mol, sub, ELEM_C)) {
-                        edg_count++;
-                    }
-                }
-                /* Alkyl groups */
-                else if (sub->element == ELEM_C && !sub->aromatic) {
-                    /* Check it's not a carbonyl carbon */
-                    if (!has_double_bond_to(mol, sub, ELEM_O) &&
-                        !has_triple_bond_to(mol, sub, ELEM_N)) {
-                        /* Simple alkyl is weak EDG */
-                    }
-                }
-            }
-        }
-    }
-    return edg_count;
-}
-
-/* Check if nitrogen is part of a guanidine N=C(N)N */
-static bool is_guanidine_nitrogen(const molecule_t* mol, const atom_t* n_atom) {
-    for (int i = 0; i < n_atom->num_neighbors; i++) {
-        const atom_t* neighbor = &mol->atoms[n_atom->neighbors[i]];
-        if (neighbor->element == ELEM_C) {
-            /* Check if C has =N and another N */
-            bool has_double_n = has_double_bond_to(mol, neighbor, ELEM_N);
-            int n_count = count_neighbors_of_element(mol, neighbor, ELEM_N);
-            if (has_double_n && n_count >= 3) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-/* Check if nitrogen is part of an amidine R-C(=N)-N */
-static bool is_amidine_nitrogen(const molecule_t* mol, const atom_t* n_atom) {
-    for (int i = 0; i < n_atom->num_neighbors; i++) {
-        const atom_t* neighbor = &mol->atoms[n_atom->neighbors[i]];
-        if (neighbor->element == ELEM_C) {
-            bool has_double_n = has_double_bond_to(mol, neighbor, ELEM_N);
-            int n_count = count_neighbors_of_element(mol, neighbor, ELEM_N);
-            if (has_double_n && n_count >= 2 && n_count < 3) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-/* ============================================================================
- * Acidic Group Detection Functions
- * ============================================================================ */
-
-/**
- * Super Acidic Groups (pKa < -1):
- * - Sulfonic acids: RS(=O)(=O)OH (~-2 to -3)
- * - Perfluorosulfonic acids (~-6 to -14)
- * - Fluorosulfonic acid, chlorosulfonic acid
- */
-static int count_super_acidic(const molecule_t* mol) {
-    int count = 0;
-
+static int acidbase_values(const molecule_t* mol, descriptor_value_t* out) {
+    static const double acid[] = {-3, 0, 3, 9.5};
+    static const double base[] = {17, 12, 7.5, 2.5};
+    for (int i = 0; i < 4; i++) out[i].i = out[i+6].i = 0;
     for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-
-        /* Sulfonic acid: S with 2 =O and one -OH */
-        if (atom->element == ELEM_S) {
-            int double_o = count_double_bonds_to(mol, atom, ELEM_O);
-
-            if (double_o >= 2) {
-                /* Check for -OH on sulfur */
-                for (int j = 0; j < atom->num_neighbors; j++) {
-                    const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                    if (neighbor->element == ELEM_O) {
-                        int bond_idx = atom->neighbor_bonds[j];
-                        bond_type_t bt = mol->bonds[bond_idx].type;
-                        if (bt == BOND_SINGLE || bt == BOND_UP || bt == BOND_DOWN) {
-                            int o_h = get_total_h(mol, neighbor);
-                            if (o_h > 0) {
-                                count++;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        const atom_t* a = &mol->atoms[i];
+        acidic_groups(mol, a, out);
+        if (superbase(mol, a)) out[6].i++;
+        base_class_t site = basic_nitrogen(mol, a);
+        if (site != NONE) out[6 + site].i++;
     }
-
-    return count;
+    potential(out, acid);
+    potential(out + 6, base);
+    return 12;
 }
 
-/**
- * Strongly Acidic Groups (pKa -1 to 1):
- * - Phosphoric acids: P(=O)(OH)x (~2.1 first pKa, but di/tri-phosphates stronger)
- * - Phosphonic acids: RP(=O)(OH)2 (~1.5-2.5)
- * - Trifluoroacetic acid: CF3-COOH (~0.5)
- * - Polyhaloacetic acids: CX3-COOH, CX2H-COOH (~0.7-1.3)
- * - Sulfinic acids: RS(=O)OH (~2)
- * - Oxalic acid (first pKa ~1.25)
- * - Picric acid (2,4,6-trinitrophenol ~0.4)
- */
-static int count_strongly_acidic(const molecule_t* mol) {
-    int count = 0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-
-        /* Phosphoric/Phosphonic acids */
-        if (atom->element == ELEM_P) {
-            bool has_double_o = has_double_bond_to(mol, atom, ELEM_O);
-
-            int oh_count = 0;
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                if (neighbor->element == ELEM_O) {
-                    int bond_idx = atom->neighbor_bonds[j];
-                    bond_type_t bt = mol->bonds[bond_idx].type;
-                    if (bt == BOND_SINGLE || bt == BOND_UP || bt == BOND_DOWN) {
-                        int o_h = get_total_h(mol, neighbor);
-                        if (o_h > 0) {
-                            oh_count++;
-                        }
-                    }
-                }
-            }
-
-            if (has_double_o && oh_count > 0) {
-                count += oh_count;
-            }
-        }
-
-        /* Sulfinic acid: RS(=O)OH (one =O, one -OH) */
-        if (atom->element == ELEM_S) {
-            int double_o = count_double_bonds_to(mol, atom, ELEM_O);
-
-            if (double_o == 1) {
-                for (int j = 0; j < atom->num_neighbors; j++) {
-                    const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                    if (neighbor->element == ELEM_O) {
-                        int bond_idx = atom->neighbor_bonds[j];
-                        bond_type_t bt = mol->bonds[bond_idx].type;
-                        if (bt == BOND_SINGLE || bt == BOND_UP || bt == BOND_DOWN) {
-                            int o_h = get_total_h(mol, neighbor);
-                            if (o_h > 0) {
-                                count++;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        /* Carboxylic acid alpha to multiple halogens or strong EWG */
-        if (atom->element == ELEM_C && has_double_bond_to(mol, atom, ELEM_O)) {
-            bool has_oh = false;
-            const atom_t* alpha_c = NULL;
-
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                int bond_idx = atom->neighbor_bonds[j];
-                bond_type_t bt = mol->bonds[bond_idx].type;
-
-                if (neighbor->element == ELEM_O &&
-                    (bt == BOND_SINGLE || bt == BOND_UP || bt == BOND_DOWN)) {
-                    int o_h = get_total_h(mol, neighbor);
-                    int o_heavy = count_heavy_neighbors(mol, neighbor);
-                    if (o_h > 0 && o_heavy == 1) {
-                        has_oh = true;
-                    }
-                }
-                if (neighbor->element == ELEM_C &&
-                    (bt == BOND_SINGLE || bt == BOND_UP || bt == BOND_DOWN)) {
-                    alpha_c = neighbor;
-                }
-            }
-
-            if (has_oh && alpha_c) {
-                int halogens = count_bonded_halogens(mol, alpha_c);
-                int fluorines = count_bonded_fluorines(mol, alpha_c);
-
-                /* Trifluoro or 2+ halogens -> strongly acidic */
-                if (fluorines >= 3 || halogens >= 2) {
-                    count++;
-                }
-            }
-
-            /* Alpha-oxo carboxylic (glyoxylic/pyruvic type) */
-            if (has_oh && alpha_c && has_double_bond_to(mol, alpha_c, ELEM_O)) {
-                count++;  /* Alpha-keto acid is more acidic */
-            }
-        }
-
-        /* Highly activated phenols (trinitrophenol/picric acid type) */
-        if (atom->element == ELEM_O && is_phenol(mol, atom)) {
-            const atom_t* ar_c = NULL;
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                if (neighbor->element == ELEM_C && neighbor->aromatic) {
-                    ar_c = neighbor;
-                    break;
-                }
-            }
-
-            if (ar_c) {
-                int ewg = count_ewg_on_ring(mol, ar_c);
-                /* 3+ strong EWG (like trinitro) makes phenol super acidic */
-                if (ewg >= 6) {  /* 3 nitro groups = 6 EWG units */
-                    count++;
-                }
-            }
-        }
+DEFINE_DESCRIPTOR_CACHE(acidbase_values, 12)
+#define ACIDBASE_FN(name, slot) \
+    static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* v) { \
+        return cached_value(mol, slot, v); \
     }
-
-    return count;
-}
-
-/**
- * Moderately Acidic Groups (pKa 1 to 5):
- * - Carboxylic acids: R-COOH (~4-5)
- * - Haloacetic acids (mono): XCH2-COOH (~2.9)
- * - Dicarboxylic acids: malonic (~2.85), succinic (~4.2)
- * - Tetrazoles (~4.5-4.9, bioisostere of COOH)
- * - Strongly activated phenols (2+ EWG, pKa 4-7)
- * - Squaric acid derivatives (~1-3)
- * - Hydroxamic acids in some cases (~8-9, but placed here when activated)
- */
-static int count_moderately_acidic(const molecule_t* mol) {
-    int count = 0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-
-        /* Carboxylic acid: C with =O and -OH */
-        if (atom->element == ELEM_C && !atom->aromatic) {
-            bool has_carbonyl_o = has_double_bond_to(mol, atom, ELEM_O);
-            if (!has_carbonyl_o) continue;
-
-            bool has_oh = false;
-            bool is_ester = false;
-            const atom_t* alpha_c = NULL;
-            bool alpha_is_carbonyl = false;
-
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                int bond_idx = atom->neighbor_bonds[j];
-                bond_type_t bt = mol->bonds[bond_idx].type;
-
-                if (neighbor->element == ELEM_O && mol->bonds[bond_idx].type != BOND_DOUBLE) {
-                    int o_h = get_total_h(mol, neighbor);
-                    int o_heavy = count_heavy_neighbors(mol, neighbor);
-
-                    if (o_h > 0 && o_heavy == 1) {
-                        has_oh = true;
-                    } else if (o_h == 0 && o_heavy == 2) {
-                        is_ester = true;
-                    }
-                }
-                if (neighbor->element == ELEM_C &&
-                    (bt == BOND_SINGLE || bt == BOND_UP || bt == BOND_DOWN)) {
-                    alpha_c = neighbor;
-                    if (has_double_bond_to(mol, neighbor, ELEM_O)) {
-                        alpha_is_carbonyl = true;
-                    }
-                }
-            }
-
-            if (has_oh && !is_ester) {
-                int halogens = 0;
-                int fluorines = 0;
-                if (alpha_c) {
-                    halogens = count_bonded_halogens(mol, alpha_c);
-                    fluorines = count_bonded_fluorines(mol, alpha_c);
-                }
-
-                /* Skip strongly acidic (handled above) */
-                if (fluorines >= 3 || halogens >= 2) continue;
-                if (alpha_is_carbonyl) continue;  /* Alpha-keto handled above */
-
-                count++;
-            }
-        }
-
-        /* Tetrazole: 5-membered aromatic ring with 4 N */
-        if (atom->element == ELEM_N && atom->aromatic) {
-            if (is_in_aromatic_ring_of_size(mol, i, 5)) {
-                int ring_n = count_ring_nitrogens(mol, i);
-                if (ring_n >= 4) {
-                    /* Only count once per tetrazole (count NH) */
-                    int h = get_total_h(mol, atom);
-                    if (h >= 1) {
-                        count++;
-                    }
-                }
-            }
-        }
-
-        /* Activated phenols (2+ EWG but not super strong) */
-        if (atom->element == ELEM_O && is_phenol(mol, atom)) {
-            const atom_t* ar_c = NULL;
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                if (neighbor->element == ELEM_C && neighbor->aromatic) {
-                    ar_c = neighbor;
-                    break;
-                }
-            }
-
-            if (ar_c) {
-                int ewg = count_ewg_on_ring(mol, ar_c);
-                /* 2-5 EWG units -> moderately acidic phenol */
-                if (ewg >= 2 && ewg < 6) {
-                    count++;
-                }
-            }
-        }
-
-        /* 1,3-Dicarbonyl systems (barbituric acid type) */
-        if (atom->element == ELEM_N && !atom->aromatic) {
-            int h = get_total_h(mol, atom);
-            if (h < 1) continue;
-
-            int carbonyl_neighbors = 0;
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                if (neighbor->element == ELEM_C && has_double_bond_to(mol, neighbor, ELEM_O)) {
-                    carbonyl_neighbors++;
-                }
-            }
-
-            /* Uracil/barbiturate type: NH between two C=O */
-            if (carbonyl_neighbors >= 2) {
-                /* Check if in ring (cyclic imide) */
-                if (atom->ring_count > 0) {
-                    count++;  /* Cyclic imides are more acidic (~4-5) */
-                }
-            }
-        }
-    }
-
-    return count;
-}
-
-/**
- * Weakly Acidic Groups (pKa 5 to 14):
- * - Simple phenols (~10)
- * - Mildly activated phenols (~7-9)
- * - Thiols: R-SH (~10-11)
- * - Thiophenols: Ar-SH (~6.5)
- * - Sulfonamides: R-SO2-NH2 (~10)
- * - Simple imides: -CO-NH-CO- (~8-10 for linear)
- * - Beta-diketones: -CO-CH2-CO- (~9)
- * - Beta-ketoesters, malonates (~10-13)
- * - Indoles, pyrroles (NH) (~15-17, weak but counted)
- * - Hydroxamic acids: R-CO-NH-OH (~8-9)
- * - Oximes: R2C=N-OH (~10-12)
- * - Triazoles (1,2,3 and 1,2,4) NH (~9-10)
- * - Benzimidazoles NH (~12-13)
- * - Cyanoacetates, malononitriles activated CH (~9-11)
- */
-static int count_weakly_acidic(const molecule_t* mol) {
-    int count = 0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-
-        /* Simple phenols (0-1 EWG) - EDG make phenols less acidic */
-        if (atom->element == ELEM_O && !atom->aromatic) {
-            if (is_phenol(mol, atom)) {
-                const atom_t* ar_c = NULL;
-                for (int j = 0; j < atom->num_neighbors; j++) {
-                    const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                    if (neighbor->element == ELEM_C && neighbor->aromatic) {
-                        ar_c = neighbor;
-                        break;
-                    }
-                }
-
-                if (ar_c) {
-                    int ewg = count_ewg_on_ring(mol, ar_c);
-                    int edg = count_edg_on_ring(mol, ar_c);
-
-                    /* Skip activated phenols (handled in moderate/strong) */
-                    if (ewg >= 2) continue;
-
-                    /* Phenols with strong EDG are less acidic (pKa ~10-11) */
-                    /* Still count them as weakly acidic but with higher pKa */
-                    if (edg >= 2) {
-                        count++;  /* EDG-substituted phenol (pKa ~10-11) */
-                    } else {
-                        count++;  /* Simple phenol (pKa ~10) */
-                    }
-                }
-            }
-        }
-
-        /* Thiols: R-SH (aliphatic ~10-11) and thiophenols (Ar-SH ~6.5) */
-        if (atom->element == ELEM_S && !atom->aromatic) {
-            int h = get_total_h(mol, atom);
-            int heavy = count_heavy_neighbors(mol, atom);
-
-            if (h >= 1 && heavy == 1) {
-                if (is_thiophenol(mol, atom)) {
-                    count++;  /* Thiophenol (pKa ~6.5) */
-                } else {
-                    count++;  /* Aliphatic thiol (pKa ~10-11) */
-                }
-            }
-        }
-
-        /* Sulfonamide: SO2-NH */
-        if (atom->element == ELEM_S) {
-            int double_o = count_double_bonds_to(mol, atom, ELEM_O);
-
-            if (double_o >= 2) {
-                for (int j = 0; j < atom->num_neighbors; j++) {
-                    const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                    if (neighbor->element == ELEM_N) {
-                        int n_h = get_total_h(mol, neighbor);
-                        if (n_h >= 1) {
-                            count++;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        /* Linear imide: -CO-NH-CO- (not cyclic, those are in moderate) */
-        if (atom->element == ELEM_N && !atom->aromatic && atom->ring_count == 0) {
-            int h = get_total_h(mol, atom);
-            if (h < 1) continue;
-
-            int carbonyl_count = 0;
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                if (neighbor->element == ELEM_C && has_double_bond_to(mol, neighbor, ELEM_O)) {
-                    carbonyl_count++;
-                }
-            }
-
-            if (carbonyl_count >= 2) {
-                count++;
-            }
-        }
-
-        /* Pyrrole/indole NH (aromatic N with H) */
-        if (atom->element == ELEM_N && atom->aromatic) {
-            int h = get_total_h(mol, atom);
-            if (h >= 1) {
-                /* Check it's not a tetrazole (handled in moderate) */
-                int ring_n = count_ring_nitrogens(mol, i);
-                if (ring_n < 4) {
-                    count++;
-                }
-            }
-        }
-
-        /* Beta-diketone: C(=O)-CH-C(=O) or activated methylene */
-        if (atom->element == ELEM_C && !atom->aromatic) {
-            int h = get_total_h(mol, atom);
-            if (h < 1) continue;
-
-            int ewg_count = 0;
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-
-                /* Carbonyl neighbor */
-                if (neighbor->element == ELEM_C && has_double_bond_to(mol, neighbor, ELEM_O)) {
-                    ewg_count++;
-                }
-                /* Cyano neighbor */
-                if (neighbor->element == ELEM_C && has_triple_bond_to(mol, neighbor, ELEM_N)) {
-                    ewg_count++;
-                }
-                /* Ester carbonyl (malonate type) */
-                if (neighbor->element == ELEM_C && has_double_bond_to(mol, neighbor, ELEM_O)) {
-                    /* Check if also has OR (ester) */
-                    for (int k = 0; k < neighbor->num_neighbors; k++) {
-                        const atom_t* nn = &mol->atoms[neighbor->neighbors[k]];
-                        if (nn->element == ELEM_O) {
-                            int bond_idx = neighbor->neighbor_bonds[k];
-                            if (mol->bonds[bond_idx].type != BOND_DOUBLE) {
-                                int o_h = get_total_h(mol, nn);
-                                if (o_h == 0) {
-                                    /* It's an ester, already counted carbonyl */
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                /* Nitro neighbor */
-                if (neighbor->element == ELEM_N && neighbor->charge > 0) {
-                    ewg_count++;
-                }
-                /* Sulfonyl neighbor */
-                if (neighbor->element == ELEM_S && count_double_bonds_to(mol, neighbor, ELEM_O) >= 2) {
-                    ewg_count++;
-                }
-            }
-
-            /* 2+ EWG makes methylene acidic */
-            if (ewg_count >= 2) {
-                count++;
-            }
-        }
-
-        /* Hydroxamic acid: R-CO-NH-OH or R-CO-N(R)-OH */
-        if (atom->element == ELEM_N && !atom->aromatic) {
-            bool has_carbonyl = false;
-            bool has_oh = false;
-
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-
-                if (neighbor->element == ELEM_C && has_double_bond_to(mol, neighbor, ELEM_O)) {
-                    has_carbonyl = true;
-                }
-                if (neighbor->element == ELEM_O) {
-                    int o_h = get_total_h(mol, neighbor);
-                    if (o_h >= 1) {
-                        has_oh = true;
-                    }
-                }
-            }
-
-            if (has_carbonyl && has_oh) {
-                count++;  /* Hydroxamic acid */
-            }
-        }
-
-        /* Oxime: C=N-OH */
-        if (atom->element == ELEM_N && !atom->aromatic) {
-            bool has_double_c = has_double_bond_to(mol, atom, ELEM_C);
-
-            if (has_double_c) {
-                for (int j = 0; j < atom->num_neighbors; j++) {
-                    const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                    if (neighbor->element == ELEM_O) {
-                        int o_h = get_total_h(mol, neighbor);
-                        if (o_h >= 1) {
-                            count++;  /* Oxime */
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        /* Boronic acid: R-B(OH)2 (pKa ~8-9) */
-        if (atom->element == ELEM_B) {
-            int oh_count = 0;
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                if (neighbor->element == ELEM_O) {
-                    int o_h = get_total_h(mol, neighbor);
-                    if (o_h >= 1) {
-                        oh_count++;
-                    }
-                }
-            }
-            if (oh_count >= 2) {
-                count++;  /* Boronic acid */
-            }
-        }
-    }
-
-    return count;
-}
-
-/* ============================================================================
- * Basic Group Detection Functions
- * ============================================================================ */
-
-/**
- * Super Basic Groups (conjugate acid pKa > 15):
- * - Alkoxides (charged): R-O(-) (~16-18)
- * - Amide anions (charged): R2N(-) (~35)
- * - Carbanions (charged)
- */
-static int count_super_basic(const molecule_t* mol) {
-    int count = 0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-
-        /* Alkoxide: O with negative charge */
-        if (atom->element == ELEM_O && atom->charge < 0) {
-            int heavy = count_heavy_neighbors(mol, atom);
-            if (heavy == 1) {
-                const atom_t* neighbor = get_neighbor_of_element(mol, atom, ELEM_C);
-                /* Exclude carboxylate (resonance stabilized) */
-                if (neighbor && !has_double_bond_to(mol, neighbor, ELEM_O)) {
-                    count++;
-                }
-            }
-        }
-
-        /* Amide anion: N with negative charge (not nitrile anion) */
-        if (atom->element == ELEM_N && atom->charge < 0) {
-            bool is_nitrile = false;
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                int bond_idx = atom->neighbor_bonds[j];
-                if (mol->bonds[bond_idx].type == BOND_TRIPLE) {
-                    is_nitrile = true;
-                    break;
-                }
-            }
-            if (!is_nitrile) {
-                count++;
-            }
-        }
-
-        /* Carbanion */
-        if (atom->element == ELEM_C && atom->charge < 0) {
-            count++;
-        }
-    }
-
-    return count;
-}
-
-/**
- * Strongly Basic Groups (conjugate acid pKa 10-14):
- * - Primary aliphatic amines: R-NH2 (~10.6)
- * - Secondary aliphatic amines: R2-NH (~11)
- * - Tertiary aliphatic amines: R3-N (~10)
- * - Cyclic aliphatic amines: piperidine (~11.2), pyrrolidine (~11.3)
- * - Guanidines: NC(=N)N (~13.6)
- * - Amidines: RC(=N)N (~12)
- * - DBU/DBN type bicyclic amidines (~12-13)
- * - Imidazoles (=N-) (~7, borderline, but counted here)
- */
-static int count_strongly_basic(const molecule_t* mol) {
-    int count = 0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-
-        /* Non-aromatic nitrogen bases */
-        if (atom->element == ELEM_N && !atom->aromatic && atom->charge == 0) {
-            int heavy = count_heavy_neighbors(mol, atom);
-
-            /* Identify nitrogen type */
-            bool is_amide = false;
-            bool is_carbamate = false;
-            bool is_urea = false;
-            bool is_sulfonamide = false;
-            bool is_guanidine_n = is_guanidine_nitrogen(mol, atom);
-            bool is_amidine_n = is_amidine_nitrogen(mol, atom);
-            bool attached_to_aromatic = false;
-
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-
-                /* Attached to aromatic (aniline) */
-                if (neighbor->aromatic) {
-                    attached_to_aromatic = true;
-                }
-
-                /* Amide: N-C=O */
-                if (neighbor->element == ELEM_C && has_double_bond_to(mol, neighbor, ELEM_O)) {
-                    /* Check if also has OR (carbamate) or NR (urea) */
-                    int n_neighbor_n = count_neighbors_of_element(mol, neighbor, ELEM_N);
-                    if (n_neighbor_n >= 2) {
-                        is_urea = true;
-                    } else {
-                        is_amide = true;
-                    }
-
-                    for (int k = 0; k < neighbor->num_neighbors; k++) {
-                        const atom_t* nn = &mol->atoms[neighbor->neighbors[k]];
-                        if (nn->element == ELEM_O && nn != neighbor) {
-                            int bond_idx = neighbor->neighbor_bonds[k];
-                            if (mol->bonds[bond_idx].type != BOND_DOUBLE) {
-                                is_carbamate = true;
-                            }
-                        }
-                    }
-                }
-
-                /* Sulfonamide: N-SO2 */
-                if (neighbor->element == ELEM_S) {
-                    int so = count_double_bonds_to(mol, neighbor, ELEM_O);
-                    if (so >= 2) is_sulfonamide = true;
-                }
-            }
-
-            /* Guanidines and amidines are strongly basic */
-            if (is_guanidine_n || is_amidine_n) {
-                count++;
-                continue;
-            }
-
-            /* Skip weakly basic nitrogen types */
-            if (is_amide || is_carbamate || is_urea || is_sulfonamide) continue;
-            if (attached_to_aromatic) continue;
-
-            /* Aliphatic amine (primary, secondary, tertiary) */
-            if (heavy >= 1 && heavy <= 3) {
-                count++;
-            }
-        }
-
-        /* Imidazole =N- (not NH) */
-        if (atom->element == ELEM_N && atom->aromatic && atom->charge == 0) {
-            int h = get_total_h(mol, atom);
-
-            if (h == 0 && is_in_aromatic_ring_of_size(mol, i, 5)) {
-                /* Check if in imidazole-type ring (has NH in same ring) */
-                if (is_in_ring_with_nh(mol, i)) {
-                    count++;  /* Imidazole =N- is basic (~7) */
-                }
-            }
-        }
-    }
-
-    return count;
-}
-
-/**
- * Moderately Basic Groups (conjugate acid pKa 5-10):
- * - Pyridines (~5.2)
- * - Alkyl-substituted pyridines (~6-7.5)
- * - Aminopyridines (4-amino ~9.2, 2-amino ~6.7)
- * - Quinolines (~4.9), isoquinolines (~5.1)
- * - Morpholine (~8.4)
- * - Thiomorpholine (~8.7)
- * - 1,2,4-Triazoles (=N-) (~2.5-10)
- * - Pyrazoles (=N-) (~2.5)
- * - Oxazoles, thiazoles (~0.8-1.2, borderline)
- */
-static int count_moderately_basic(const molecule_t* mol) {
-    int count = 0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-
-        /* Aromatic nitrogen (pyridine-like) without H */
-        if (atom->element == ELEM_N && atom->aromatic && atom->charge == 0) {
-            int h = get_total_h(mol, atom);
-
-            if (h == 0) {
-                /* Check ring size and type */
-                bool is_6_ring = is_in_aromatic_ring_of_size(mol, i, 6);
-                bool is_5_ring = is_in_aromatic_ring_of_size(mol, i, 5);
-
-                /* 6-membered aromatic N (pyridine/quinoline type) */
-                if (is_6_ring) {
-                    count++;
-                }
-                /* 5-membered but NOT imidazole type (no NH in ring) */
-                else if (is_5_ring) {
-                    bool has_nh_in_ring = is_in_ring_with_nh(mol, i);
-                    if (!has_nh_in_ring) {
-                        /* Oxazole, thiazole, pyrazole =N- type */
-                        count++;
-                    }
-                    /* Imidazole handled in strong */
-                }
-            }
-        }
-
-        /* Morpholine/thiomorpholine (saturated heterocycle with N) */
-        if (atom->element == ELEM_N && !atom->aromatic && atom->charge == 0) {
-            if (atom->ring_count > 0) {
-                /* Check if it's a 6-membered saturated ring with O or S */
-                for (int r = 0; r < mol->num_rings; r++) {
-                    const ring_t* ring = &mol->rings[r];
-                    if (ring->aromatic || ring->size != 6) continue;
-
-                    bool has_this_n = false;
-                    bool has_o_or_s = false;
-
-                    for (int j = 0; j < ring->size; j++) {
-                        if (ring->atoms[j] == i) has_this_n = true;
-                        element_t e = mol->atoms[ring->atoms[j]].element;
-                        if (e == ELEM_O || e == ELEM_S) has_o_or_s = true;
-                    }
-
-                    if (has_this_n && has_o_or_s) {
-                        /* Check it's not already counted as strong base */
-                        bool attached_to_aromatic = false;
-                        bool is_amide = false;
-
-                        for (int j = 0; j < atom->num_neighbors; j++) {
-                            const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-                            if (neighbor->aromatic) attached_to_aromatic = true;
-                            if (neighbor->element == ELEM_C && has_double_bond_to(mol, neighbor, ELEM_O)) {
-                                is_amide = true;
-                            }
-                        }
-
-                        if (!attached_to_aromatic && !is_amide) {
-                            count++;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    return count;
-}
-
-/**
- * Weakly Basic Groups (conjugate acid pKa 0-5):
- * - Anilines (~4.6)
- * - Substituted anilines (EWG decrease, EDG increase basicity)
- * - N,N-Dialkylanilines (~5.1)
- * - Amides (as bases) (~-0.5)
- * - Ureas (~0.1)
- * - Ethers (R-O-R) (~-3.5)
- * - Esters (~-6)
- * - Ketones/aldehydes (~-7)
- * - Thioethers (~-6)
- * - Nitriles (~-10)
- * - Furan, thiophene, pyrrole (ring atoms)
- */
-static int count_weakly_basic(const molecule_t* mol) {
-    int count = 0;
-
-    for (int i = 0; i < mol->num_atoms; i++) {
-        const atom_t* atom = &mol->atoms[i];
-
-        /* Aniline: N on aromatic ring */
-        if (atom->element == ELEM_N && !atom->aromatic && atom->charge == 0) {
-            bool attached_to_aromatic = false;
-            bool is_amide = false;
-            bool is_guanidine_n = is_guanidine_nitrogen(mol, atom);
-            bool is_amidine_n = is_amidine_nitrogen(mol, atom);
-
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                const atom_t* neighbor = &mol->atoms[atom->neighbors[j]];
-
-                if (neighbor->element == ELEM_C && neighbor->aromatic) {
-                    attached_to_aromatic = true;
-                }
-                if (neighbor->element == ELEM_C && has_double_bond_to(mol, neighbor, ELEM_O)) {
-                    is_amide = true;
-                }
-            }
-
-            /* Skip guanidines/amidines (strong) */
-            if (is_guanidine_n || is_amidine_n) continue;
-
-            if (attached_to_aromatic && !is_amide) {
-                count++;  /* Aniline */
-            } else if (is_amide) {
-                count++;  /* Amide N as weak base */
-            }
-        }
-
-        /* Ether oxygen (R-O-R) */
-        if (atom->element == ELEM_O && !atom->aromatic && atom->charge == 0) {
-            int h = get_total_h(mol, atom);
-            int heavy = count_heavy_neighbors(mol, atom);
-
-            bool is_carbonyl = false;
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                int bond_idx = atom->neighbor_bonds[j];
-                if (mol->bonds[bond_idx].type == BOND_DOUBLE) {
-                    is_carbonyl = true;
-                    break;
-                }
-            }
-
-            if (!is_carbonyl && h == 0 && heavy == 2) {
-                count++;  /* Ether */
-            }
-        }
-
-        /* Carbonyl oxygen (ketone/aldehyde/ester) */
-        if (atom->element == ELEM_O && !atom->aromatic) {
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                int bond_idx = atom->neighbor_bonds[j];
-                if (mol->bonds[bond_idx].type == BOND_DOUBLE) {
-                    const atom_t* c = &mol->atoms[atom->neighbors[j]];
-                    if (c->element == ELEM_C) {
-                        count++;
-                        break;
-                    }
-                }
-            }
-        }
-
-        /* Thioether (R-S-R) */
-        if (atom->element == ELEM_S && !atom->aromatic && atom->charge == 0) {
-            int h = get_total_h(mol, atom);
-            int heavy = count_heavy_neighbors(mol, atom);
-
-            /* Check not sulfoxide/sulfone */
-            int double_o = count_double_bonds_to(mol, atom, ELEM_O);
-
-            if (h == 0 && heavy == 2 && double_o == 0) {
-                count++;  /* Thioether */
-            }
-        }
-
-        /* Nitrile nitrogen */
-        if (atom->element == ELEM_N && !atom->aromatic) {
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                int bond_idx = atom->neighbor_bonds[j];
-                if (mol->bonds[bond_idx].type == BOND_TRIPLE) {
-                    const atom_t* c = &mol->atoms[atom->neighbors[j]];
-                    if (c->element == ELEM_C) {
-                        count++;
-                        break;
-                    }
-                }
-            }
-        }
-
-        /* Aromatic O (furan) and S (thiophene) */
-        if ((atom->element == ELEM_O || atom->element == ELEM_S) && atom->aromatic) {
-            count++;  /* Very weak base */
-        }
-    }
-
-    return count;
-}
-
-/* ============================================================================
- * Descriptor Compute Functions
- * ============================================================================ */
-
-static cchem_status_t desc_super_acidic_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-    value->i = count_super_acidic(mol);
-    return CCHEM_OK;
-}
-
-static cchem_status_t desc_strongly_acidic_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-    value->i = count_strongly_acidic(mol);
-    return CCHEM_OK;
-}
-
-static cchem_status_t desc_moderately_acidic_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-    value->i = count_moderately_acidic(mol);
-    return CCHEM_OK;
-}
-
-static cchem_status_t desc_weakly_acidic_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-    value->i = count_weakly_acidic(mol);
-    return CCHEM_OK;
-}
-
-static cchem_status_t desc_total_acidic_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-    value->i = count_super_acidic(mol) + count_strongly_acidic(mol) +
-               count_moderately_acidic(mol) + count_weakly_acidic(mol);
-    return CCHEM_OK;
-}
-
-static cchem_status_t desc_mean_acidic_potential(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int n_super = count_super_acidic(mol);
-    int n_strong = count_strongly_acidic(mol);
-    int n_moderate = count_moderately_acidic(mol);
-    int n_weak = count_weakly_acidic(mol);
-
-    int total = n_super + n_strong + n_moderate + n_weak;
-
-    if (total == 0) {
-        value->d = 0.0;
-    } else {
-        double sum = n_super * PKA_SUPER_ACIDIC_MID +
-                     n_strong * PKA_STRONG_ACIDIC_MID +
-                     n_moderate * PKA_MODERATE_ACIDIC_MID +
-                     n_weak * PKA_WEAK_ACIDIC_MID;
-        value->d = sum / total;
-    }
-
-    return CCHEM_OK;
-}
-
-static cchem_status_t desc_super_basic_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-    value->i = count_super_basic(mol);
-    return CCHEM_OK;
-}
-
-static cchem_status_t desc_strongly_basic_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-    value->i = count_strongly_basic(mol);
-    return CCHEM_OK;
-}
-
-static cchem_status_t desc_moderately_basic_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-    value->i = count_moderately_basic(mol);
-    return CCHEM_OK;
-}
-
-static cchem_status_t desc_weakly_basic_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-    value->i = count_weakly_basic(mol);
-    return CCHEM_OK;
-}
-
-static cchem_status_t desc_total_basic_count(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-    value->i = count_super_basic(mol) + count_strongly_basic(mol) +
-               count_moderately_basic(mol) + count_weakly_basic(mol);
-    return CCHEM_OK;
-}
-
-static cchem_status_t desc_mean_basic_potential(const molecule_t* mol, descriptor_value_t* value) {
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT;
-
-    int n_super = count_super_basic(mol);
-    int n_strong = count_strongly_basic(mol);
-    int n_moderate = count_moderately_basic(mol);
-    int n_weak = count_weakly_basic(mol);
-
-    int total = n_super + n_strong + n_moderate + n_weak;
-
-    if (total == 0) {
-        value->d = 0.0;
-    } else {
-        double sum = n_super * PKA_SUPER_BASIC_MID +
-                     n_strong * PKA_STRONG_BASIC_MID +
-                     n_moderate * PKA_MODERATE_BASIC_MID +
-                     n_weak * PKA_WEAK_BASIC_MID;
-        value->d = sum / total;
-    }
-
-    return CCHEM_OK;
-}
-
-/* ============================================================================
- * Registration
- * ============================================================================ */
-
-#define REGISTER_ACIDBASE_COUNT(name_str, desc_str, func) do { \
-    descriptor_def_t def = {0}; \
-    strncpy(def.name, name_str, MAX_DESCRIPTOR_NAME - 1); \
-    strncpy(def.description, desc_str, sizeof(def.description) - 1); \
-    def.category = DESC_CATEGORY_PROPERTIES; \
-    def.value_type = DESC_VALUE_INT; \
-    def.compute = func; \
-    descriptor_register(&def); \
-} while(0)
-
-#define REGISTER_ACIDBASE_DOUBLE(name_str, desc_str, func) do { \
-    descriptor_def_t def = {0}; \
-    strncpy(def.name, name_str, MAX_DESCRIPTOR_NAME - 1); \
-    strncpy(def.description, desc_str, sizeof(def.description) - 1); \
-    def.category = DESC_CATEGORY_PROPERTIES; \
-    def.value_type = DESC_VALUE_DOUBLE; \
-    def.compute = func; \
-    descriptor_register(&def); \
-} while(0)
+ACIDBASE_FN(super_acidic_count, 0)
+ACIDBASE_FN(strongly_acidic_count, 1)
+ACIDBASE_FN(moderately_acidic_count, 2)
+ACIDBASE_FN(weakly_acidic_count, 3)
+ACIDBASE_FN(total_acidic_count, 4)
+ACIDBASE_FN(mean_acidic_potential, 5)
+ACIDBASE_FN(super_basic_count, 6)
+ACIDBASE_FN(strongly_basic_count, 7)
+ACIDBASE_FN(moderately_basic_count, 8)
+ACIDBASE_FN(weakly_basic_count, 9)
+ACIDBASE_FN(total_basic_count, 10)
+ACIDBASE_FN(mean_basic_potential, 11)
 
 void descriptors_register_acidbase(void) {
-    /* Acidic group counts */
-    REGISTER_ACIDBASE_COUNT("SuperAcidicCount", "Super acidic groups (pKa < -1): sulfonic acids", desc_super_acidic_count);
-    REGISTER_ACIDBASE_COUNT("StronglyAcidicCount", "Strongly acidic groups (pKa -1 to 1): phosphoric, haloacetic", desc_strongly_acidic_count);
-    REGISTER_ACIDBASE_COUNT("ModeratelyAcidicCount", "Moderately acidic groups (pKa 1-5): carboxylic acids, tetrazoles", desc_moderately_acidic_count);
-    REGISTER_ACIDBASE_COUNT("WeaklyAcidicCount", "Weakly acidic groups (pKa 5-14): phenols, thiols, sulfonamides", desc_weakly_acidic_count);
-    REGISTER_ACIDBASE_COUNT("TotalAcidicFunctions", "Total count of all acidic functional groups", desc_total_acidic_count);
-    REGISTER_ACIDBASE_DOUBLE("MeanAcidicPotential", "Mean pKa of acidic groups weighted by count", desc_mean_acidic_potential);
-
-    /* Basic group counts */
-    REGISTER_ACIDBASE_COUNT("SuperBasicCount", "Super basic groups (conj. pKa > 15): alkoxides, amide anions", desc_super_basic_count);
-    REGISTER_ACIDBASE_COUNT("StronglyBasicCount", "Strongly basic groups (conj. pKa 10-14): aliphatic amines, guanidines", desc_strongly_basic_count);
-    REGISTER_ACIDBASE_COUNT("ModeratelyBasicCount", "Moderately basic groups (conj. pKa 5-10): pyridines, morpholine", desc_moderately_basic_count);
-    REGISTER_ACIDBASE_COUNT("WeaklyBasicCount", "Weakly basic groups (conj. pKa 0-5): anilines, amides, ethers", desc_weakly_basic_count);
-    REGISTER_ACIDBASE_COUNT("TotalBasicFunctions", "Total count of all basic functional groups", desc_total_basic_count);
-    REGISTER_ACIDBASE_DOUBLE("MeanBasicPotential", "Mean pKa of basic groups weighted by count", desc_mean_basic_potential);
+#define DEF(key, text, type, fn) { .name = key, .description = text, .category = DESC_CATEGORY_PROPERTIES, \
+                                   .value_type = DESC_VALUE_##type, .compute = fn }
+    static const descriptor_def_t defs[] = {
+        DEF("SuperAcidicCount", "Super acidic groups (heuristic): sulfonic acids", INT, desc_super_acidic_count),
+        DEF("StronglyAcidicCount", "Strongly acidic groups (heuristic): phosphoric, haloacetic", INT, desc_strongly_acidic_count),
+        DEF("ModeratelyAcidicCount", "Moderately acidic groups (heuristic): carboxylic acids, tetrazoles", INT, desc_moderately_acidic_count),
+        DEF("WeaklyAcidicCount", "Weakly acidic groups (heuristic): phenols, thiols, sulfonamides", INT, desc_weakly_acidic_count),
+        DEF("TotalAcidicFunctions", "Total count of all acidic functional groups", INT, desc_total_acidic_count),
+        DEF("MeanAcidicPotential", "Heuristic mean of acidic pKa class midpoints", DOUBLE, desc_mean_acidic_potential),
+        DEF("SuperBasicCount", "Heuristic carbanion, alkoxide and NH2-/alkyl amide sites", INT, desc_super_basic_count),
+        DEF("StronglyBasicCount", "Strongly basic groups (heuristic): aliphatic amines, guanidines", INT, desc_strongly_basic_count),
+        DEF("ModeratelyBasicCount", "Moderately basic groups (heuristic): pyridines, morpholine", INT, desc_moderately_basic_count),
+        DEF("WeaklyBasicCount", "Weakly basic groups (heuristic): anilines, diazines", INT, desc_weakly_basic_count),
+        DEF("TotalBasicFunctions", "Total count of all basic functional groups", INT, desc_total_basic_count),
+        DEF("MeanBasicPotential", "Heuristic mean of basic pKa class midpoints", DOUBLE, desc_mean_basic_potential),
+    };
+#undef DEF
+    for (int i = 0; i < 12; i++) descriptor_register(&defs[i]);
 }

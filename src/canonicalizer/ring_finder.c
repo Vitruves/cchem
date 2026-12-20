@@ -1,296 +1,202 @@
-/**
- * @file ring_finder.c
- * @brief Ring detection algorithms (SSSR)
- */
-
-#include "cchem/compat.h"
+/* Symmetrized smallest rings. A cycle that contains a shortcut splits
+ * into shorter cycles. Hence any relevant cycle consists of two shortest
+ * paths from its lowest-index atom, meeting at an opposite vertex (even)
+ * or an opposite bond (odd). Keep all equally short alternatives. */
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
 #include "cchem/canonicalizer/ring_finder.h"
 
-/* Thread-local scratch memory to avoid malloc/free per molecule */
-#define RING_FINDER_MAX_ATOMS 1024  /* Max atoms for thread-local buffers */
-
 typedef struct {
-    bool visited[RING_FINDER_MAX_ATOMS];
-    int distance[RING_FINDER_MAX_ATOMS];
-    int ring_path[MAX_RING_SIZE];
-    int queue_data[RING_FINDER_MAX_ATOMS * 2];
-    int queue_parent[RING_FINDER_MAX_ATOMS * 2];
-    int queue_parent_bond[RING_FINDER_MAX_ATOMS * 2];
-    bool initialized;
-} ring_finder_scratch_t;
+    int distance, queue;
+    unsigned branches;
+} bfs_node_t;
 
-static __thread ring_finder_scratch_t tl_scratch = {0};
-
-/* Queue for BFS (uses thread-local storage or heap for large molecules) */
-typedef struct {
-    int* data;
-    int* parent;
-    int* parent_bond;
-    int front;
-    int back;
-    int capacity;
-    bool heap_allocated;  /* True if using heap memory */
-} bfs_queue_t;
-
-static void bfs_queue_init_tl(bfs_queue_t* q, int capacity) {
-    q->data = tl_scratch.queue_data;
-    q->parent = tl_scratch.queue_parent;
-    q->parent_bond = tl_scratch.queue_parent_bond;
-    q->capacity = RING_FINDER_MAX_ATOMS * 2;
-    q->front = 0;
-    q->back = 0;
-    q->heap_allocated = false;
-    (void)capacity;
-}
-
-static bfs_queue_t* bfs_queue_create(int capacity) {
-    bfs_queue_t* q = (bfs_queue_t*)calloc(1, sizeof(bfs_queue_t));
-    if (!q) return NULL;
-
-    q->data = (int*)calloc(capacity, sizeof(int));
-    q->parent = (int*)calloc(capacity, sizeof(int));
-    q->parent_bond = (int*)calloc(capacity, sizeof(int));
-
-    if (!q->data || !q->parent || !q->parent_bond) {
-        if (q->data) free(q->data);
-        if (q->parent) free(q->parent);
-        if (q->parent_bond) free(q->parent_bond);
-        free(q);
-        return NULL;
+static cchem_status_t add_candidate(molecule_t* mol, const int* path, int n) {
+    /* The number of shortest paths in a graph can be exponential. */
+    if (mol->num_rings >= MAX_RINGS * MAX_RING_SIZE) return CCHEM_ERROR_RING_CLOSURE;
+    if (mol->num_rings == mol->rings_capacity) {
+        int capacity = 2 * mol->rings_capacity;
+        ring_t* rings = realloc(mol->rings, capacity * sizeof(*rings));
+        if (!rings) return CCHEM_ERROR_MEMORY;
+        mol->rings = rings;
+        mol->rings_capacity = capacity;
     }
-
-    q->capacity = capacity;
-    q->front = 0;
-    q->back = 0;
-    q->heap_allocated = true;
-    return q;
-}
-
-static void bfs_queue_free(bfs_queue_t* q) {
-    if (q && q->heap_allocated) {
-        if (q->data) free(q->data);
-        if (q->parent) free(q->parent);
-        if (q->parent_bond) free(q->parent_bond);
-        free(q);
-    }
-}
-
-static void bfs_queue_push(bfs_queue_t* q, int atom, int parent, int parent_bond) {
-    if (q->back < q->capacity) {
-        q->data[q->back] = atom;
-        q->parent[q->back] = parent;
-        q->parent_bond[q->back] = parent_bond;
-        q->back++;
-    }
-}
-
-static bool bfs_queue_empty(bfs_queue_t* q) {
-    return q->front >= q->back;
-}
-
-/* Ensure ring capacity */
-static cchem_status_t molecule_ensure_ring_capacity(molecule_t* mol) {
-    if (mol->num_rings < mol->rings_capacity) return CCHEM_OK;
-
-    int new_cap = mol->rings_capacity * 2;
-    ring_t* new_rings = (ring_t*)realloc(mol->rings, new_cap * sizeof(ring_t));
-    if (!new_rings) return CCHEM_ERROR_MEMORY;
-
-    mol->rings = new_rings;
-    mol->rings_capacity = new_cap;
+    ring_t* r = &mol->rings[mol->num_rings++];
+    r->size = n;
+    memcpy(r->atoms, path, n * sizeof(int));
+    for (int k = 0; k < n; k++)
+        r->bonds[k] = molecule_get_bond_index(mol, path[k], path[(k + 1) % n]);
     return CCHEM_OK;
 }
 
-/* Add ring to molecule */
-static cchem_status_t molecule_add_ring(molecule_t* mol, int* atoms, int size) {
-    if (molecule_ensure_ring_capacity(mol) != CCHEM_OK) {
-        return CCHEM_ERROR_MEMORY;
-    }
-
-    ring_t* ring = &mol->rings[mol->num_rings];
-    memset(ring, 0, sizeof(ring_t));
-
-    ring->size = size;
-    ring->index = mol->num_rings;
-
-    for (int i = 0; i < size; i++) {
-        ring->atoms[i] = atoms[i];
-
-        /* Update atom ring count */
-        mol->atoms[atoms[i]].ring_count++;
-    }
-
-    /* Find bonds in ring */
-    ring->aromatic = true;  /* Assume aromatic, check later */
-    for (int i = 0; i < size; i++) {
-        int a1 = atoms[i];
-        int a2 = atoms[(i + 1) % size];
-        int bond_idx = molecule_get_bond_index(mol, a1, a2);
-
-        if (bond_idx >= 0) {
-            ring->bonds[i] = bond_idx;
-            mol->bonds[bond_idx].in_ring = true;
-
-            /* Check aromaticity */
-            if (!mol->bonds[bond_idx].aromatic) {
-                ring->aromatic = false;
-            }
-
-            /* Add ring to bond */
-            bond_t* bond = &mol->bonds[bond_idx];
-            if (bond->num_rings < MAX_RINGS) {
-                bond->ring_ids[bond->num_rings++] = mol->num_rings;
-            }
-        } else {
-            ring->bonds[i] = -1;
+/* Walk both arms back one level at a time. Two paths can intersect
+ * only at the same level. Branch masks prune paths that must meet before
+ * the root. Recursion depth is bounded by MAX_RING_SIZE / 2. */
+static cchem_status_t close_cycle(molecule_t* mol, const bfs_node_t* v,
+                                  int left, int right, int* path, int n) {
+    unsigned mask = v[left].branches | v[right].branches;
+    if (left == right || !v[left].branches || !v[right].branches || !(mask & (mask - 1)))
+        return CCHEM_OK;
+    int d = v[left].distance;
+    path[d] = left;
+    path[n - d] = right;
+    if (d == 1) return add_candidate(mol, path, n);
+    const atom_t* a = &mol->atoms[left];
+    const atom_t* b = &mol->atoms[right];
+    for (int i = 0; i < a->num_neighbors; i++) {
+        int x = a->neighbors[i];
+        if (v[x].distance != d - 1) continue;
+        for (int j = 0; j < b->num_neighbors; j++) {
+            int y = b->neighbors[j];
+            if (v[y].distance != d - 1) continue;
+            cchem_status_t status = close_cycle(mol, v, x, y, path, n);
+            if (status != CCHEM_OK) return status;
         }
     }
+    return CCHEM_OK;
+}
 
-    mol->num_rings++;
+static cchem_status_t candidates_from(molecule_t* mol, int root, bfs_node_t* v) {
+    for (int i = 0; i < mol->num_atoms; i++) {
+        v[i].distance = -1;
+        v[i].branches = 0;
+    }
+    v[root].distance = 0;
+    v[0].queue = root;
+    int head = 0, tail = 1;
+    while (head < tail) {
+        int i = v[head++].queue;
+        if (v[i].distance >= MAX_RING_SIZE / 2) continue;
+        const atom_t* a = &mol->atoms[i];
+        for (int k = 0; k < a->num_neighbors; k++) {
+            int j = a->neighbors[k];
+            if (mol->atoms[j].num_neighbors < 2) continue;
+            if (v[j].distance == -1) {
+                v[j].distance = v[i].distance + 1;
+                v[tail++].queue = j;
+            }
+            if (j > root && v[j].distance == v[i].distance + 1)
+                v[j].branches |= i == root ? 1u << k : v[i].branches;
+        }
+    }
+    int path[MAX_RING_SIZE] = {root};
+    for (int k = 1; k < tail; k++) {
+        int i = v[k].queue;
+        int d = v[i].distance;
+        if (!v[i].branches) continue;
+        const atom_t* a = &mol->atoms[i];
+        for (int j = 0; j < a->num_neighbors; j++) {
+            int x = a->neighbors[j];
+            if (v[x].distance == d && i < x && 2 * d + 1 <= MAX_RING_SIZE) {
+                cchem_status_t status = close_cycle(mol, v, i, x, path, 2 * d + 1);
+                if (status != CCHEM_OK) return status;
+            }
+            if (d < 2 || v[x].distance != d - 1) continue;
+            for (int m = 0; m < j; m++) {
+                int y = a->neighbors[m];
+                if (v[y].distance != d - 1) continue;
+                path[d] = i;
+                cchem_status_t status = close_cycle(mol, v, x, y, path, 2 * d);
+                if (status != CCHEM_OK) return status;
+            }
+        }
+    }
+    return CCHEM_OK;
+}
+
+static int by_size(const void* lhs, const void* rhs) {
+    const ring_t* a = lhs;
+    const ring_t* b = rhs;
+    return a->size - b->size;
+}
+
+/* Gaussian elimination over GF(2) on bond-incidence vectors. The first
+ * pivot of the same size already proves independence from shorter rings. */
+static cchem_status_t select_rings(molecule_t* mol, int rank) {
+    int words = (mol->num_bonds + 63) / 64;
+    uint64_t* basis = calloc((size_t)(rank + 1) * words, sizeof(*basis));
+    int* pivot = calloc(mol->num_bonds, sizeof(*pivot));
+    int* length = calloc(rank + 1, sizeof(*length));
+    if (!basis || !pivot || !length) {
+        free(basis);
+        free(pivot);
+        free(length);
+        return CCHEM_ERROR_MEMORY;
+    }
+    qsort(mol->rings, mol->num_rings, sizeof(*mol->rings), by_size);
+    int kept = 0, dim = 0;
+    for (int k = 0; k < mol->num_rings; k++) {
+        ring_t* r = &mol->rings[k];
+        if (dim == rank && r->size > length[dim]) break;
+        uint64_t* row = basis;
+        memset(row, 0, words * sizeof(*row));
+        for (int i = 0; i < r->size; i++) {
+            int b = r->bonds[i];
+            row[b / 64] |= UINT64_C(1) << (b % 64);
+        }
+        bool relevant = false;
+        for (int b = 0; b < mol->num_bonds; b++) {
+            if (!(row[b / 64] & (UINT64_C(1) << (b % 64)))) continue;
+            int p = pivot[b];
+            if (!p) {
+                if (dim == rank) break;
+                pivot[b] = ++dim;
+                length[dim] = r->size;
+                memcpy(basis + dim * words, row, words * sizeof(*row));
+                relevant = true;
+                break;
+            }
+            if (length[p] == r->size) relevant = true;
+            for (int j = b / 64; j < words; j++) row[j] ^= basis[p * words + j];
+        }
+        if (relevant) mol->rings[kept++] = *r;
+    }
+    free(basis);
+    free(pivot);
+    free(length);
+    if (dim != rank || kept > MAX_RINGS) return CCHEM_ERROR_RING_CLOSURE;
+    mol->num_rings = kept;
+    for (int k = 0; k < kept; k++) {
+        ring_t* r = &mol->rings[k];
+        r->index = k;
+        r->aromatic = true;
+        for (int i = 0; i < r->size; i++) {
+            mol->atoms[r->atoms[i]].ring_count++;
+            bond_t* b = &mol->bonds[r->bonds[i]];
+            b->in_ring = true;
+            b->ring_ids[b->num_rings++] = k;
+            if (!b->aromatic) r->aromatic = false;
+        }
+    }
     return CCHEM_OK;
 }
 
 cchem_status_t ring_finder_sssr(molecule_t* mol) {
     if (!mol) return CCHEM_ERROR_INVALID_INPUT;
-
-    /* Reset ring data */
+    mol->rings_computed = false;
     mol->num_rings = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        mol->atoms[i].ring_count = 0;
-    }
+    for (int i = 0; i < mol->num_atoms; i++) mol->atoms[i].ring_count = 0;
     for (int i = 0; i < mol->num_bonds; i++) {
         mol->bonds[i].in_ring = false;
         mol->bonds[i].num_rings = 0;
     }
-
-    /* SSSR size = num_bonds - num_atoms + num_fragments */
-    molecule_find_fragments(mol);
-    int expected_rings = mol->num_bonds - mol->num_atoms + mol->num_fragments;
-
-    if (expected_rings <= 0) {
-        mol->rings_computed = true;
-        return CCHEM_OK;
-    }
-
-    /* Use thread-local scratch memory for small molecules (common case) */
-    bool use_tl = (mol->num_atoms <= RING_FINDER_MAX_ATOMS);
-
-    bool* visited;
-    int* distance;
-    int* ring_path;
-    bfs_queue_t queue_stack;
-    bfs_queue_t* queue;
-
-    if (use_tl) {
-        /* Use pre-allocated thread-local buffers (zero malloc) */
-        visited = tl_scratch.visited;
-        distance = tl_scratch.distance;
-        ring_path = tl_scratch.ring_path;
-        bfs_queue_init_tl(&queue_stack, mol->num_atoms * 2);
-        queue = &queue_stack;
-    } else {
-        /* Fall back to heap for large molecules */
-        visited = (bool*)calloc(mol->num_atoms, sizeof(bool));
-        distance = (int*)calloc(mol->num_atoms, sizeof(int));
-        ring_path = (int*)calloc(MAX_RING_SIZE, sizeof(int));
-        queue = bfs_queue_create(mol->num_atoms * 2);
-
-        if (!visited || !distance || !ring_path || !queue) {
-            if (visited) free(visited);
-            if (distance) free(distance);
-            if (ring_path) free(ring_path);
-            if (queue) bfs_queue_free(queue);
-            return CCHEM_ERROR_MEMORY;
+    cchem_status_t status = molecule_find_fragments(mol);
+    if (status != CCHEM_OK) return status;
+    int rank = mol->num_bonds - mol->num_atoms + mol->num_fragments;
+    if (rank > MAX_RINGS) return CCHEM_ERROR_RING_CLOSURE;
+    if (rank > 0) {
+        bfs_node_t* v = malloc(mol->num_atoms * sizeof(*v));
+        if (!v) return CCHEM_ERROR_MEMORY;
+        for (int root = 0; root < mol->num_atoms && status == CCHEM_OK; root++) {
+            if (mol->atoms[root].num_neighbors >= 2) status = candidates_from(mol, root, v);
+        }
+        free(v);
+        if (status == CCHEM_OK) status = select_rings(mol, rank);
+        if (status != CCHEM_OK) {
+            mol->num_rings = 0;
+            return status;
         }
     }
-
-    /* Process each bond that could be part of a ring */
-    for (int bond_idx = 0; bond_idx < mol->num_bonds && mol->num_rings < expected_rings; bond_idx++) {
-        bond_t* bond = &mol->bonds[bond_idx];
-
-        /* Skip if already in a ring */
-        if (bond->in_ring) continue;
-
-        int start = bond->atom1;
-        int end = bond->atom2;
-
-        /* BFS to find shortest path excluding this bond */
-        memset(visited, 0, mol->num_atoms * sizeof(bool));
-        for (int i = 0; i < mol->num_atoms; i++) {
-            distance[i] = -1;
-        }
-
-        queue->front = 0;
-        queue->back = 0;
-
-        bfs_queue_push(queue, start, -1, -1);
-        visited[start] = true;
-        distance[start] = 0;
-
-        bool found_ring = false;
-
-        while (!bfs_queue_empty(queue) && !found_ring) {
-            int curr = queue->data[queue->front];
-            int curr_dist = distance[curr];
-            queue->front++;
-
-            atom_t* atom = &mol->atoms[curr];
-
-            for (int i = 0; i < atom->num_neighbors; i++) {
-                int neighbor = atom->neighbors[i];
-                int neighbor_bond = atom->neighbor_bonds[i];
-
-                /* Skip the bond we're testing */
-                if (neighbor_bond == bond_idx) continue;
-
-                if (!visited[neighbor]) {
-                    visited[neighbor] = true;
-                    distance[neighbor] = curr_dist + 1;
-                    bfs_queue_push(queue, neighbor, curr, neighbor_bond);
-
-                    /* Found the end - we have a ring */
-                    if (neighbor == end) {
-                        /* Reconstruct ring path */
-                        int ring_size = 0;
-                        int temp = neighbor;
-
-                        while (temp != -1 && ring_size < MAX_RING_SIZE) {
-                            ring_path[ring_size++] = temp;
-
-                            int parent = -1;
-                            for (int j = 0; j < queue->back; j++) {
-                                if (queue->data[j] == temp) {
-                                    parent = queue->parent[j];
-                                    break;
-                                }
-                            }
-                            temp = parent;
-                        }
-
-                        /* Add ring to molecule */
-                        if (ring_size >= 3) {
-                            molecule_add_ring(mol, ring_path, ring_size);
-                        }
-
-                        found_ring = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    /* Only free heap-allocated memory */
-    if (!use_tl) {
-        free(visited);
-        free(distance);
-        free(ring_path);
-        bfs_queue_free(queue);
-    }
-
     mol->rings_computed = true;
     return CCHEM_OK;
 }
@@ -309,92 +215,6 @@ int ring_finder_bond_ring_count(const molecule_t* mol, int bond_idx) {
     return mol->bonds[bond_idx].num_rings;
 }
 
-/* Count pi electrons for aromaticity (Huckel's rule: 4n+2) */
-int ring_finder_count_pi_electrons(const molecule_t* mol, const ring_t* ring) {
-    if (!mol || !ring) return 0;
-
-    int pi_electrons = 0;
-
-    for (int i = 0; i < ring->size; i++) {
-        int atom_idx = ring->atoms[i];
-        const atom_t* atom = &mol->atoms[atom_idx];
-
-        /* Carbon: 1 pi electron if part of aromatic system */
-        if (atom->element == ELEM_C) {
-            if (atom->aromatic) {
-                pi_electrons += 1;
-            }
-        }
-        /* Nitrogen: 1 or 2 pi electrons depending on lone pair */
-        else if (atom->element == ELEM_N) {
-            if (atom->charge == 1) {
-                pi_electrons += 1;  /* Pyridinium-like */
-            } else if (atom->num_neighbors == 2) {
-                pi_electrons += 2;  /* Pyrrole-like (lone pair) */
-            } else {
-                pi_electrons += 1;  /* Pyridine-like */
-            }
-        }
-        /* Oxygen: 2 pi electrons (lone pair) */
-        else if (atom->element == ELEM_O) {
-            pi_electrons += 2;
-        }
-        /* Sulfur: 2 pi electrons (lone pair) */
-        else if (atom->element == ELEM_S) {
-            pi_electrons += 2;
-        }
-    }
-
-    return pi_electrons;
-}
-
-bool ring_finder_is_aromatic_ring(const molecule_t* mol, const ring_t* ring) {
-    if (!mol || !ring) return false;
-
-    /* Check Huckel's rule: 4n+2 pi electrons */
-    int pi = ring_finder_count_pi_electrons(mol, ring);
-
-    /* 4n+2 for n = 0, 1, 2, 3, ... gives 2, 6, 10, 14, ... */
-    if (pi < 2) return false;
-
-    int remainder = (pi - 2) % 4;
-    return (remainder == 0);
-}
-
 cchem_status_t ring_finder_perceive_aromaticity(molecule_t* mol) {
-    if (!mol) return CCHEM_ERROR_INVALID_INPUT;
-
-    /* First find rings if not done */
-    if (!mol->rings_computed) {
-        cchem_status_t status = ring_finder_sssr(mol);
-        if (status != CCHEM_OK) return status;
-    }
-
-    /* Check each ring for aromaticity */
-    for (int r = 0; r < mol->num_rings; r++) {
-        ring_t* ring = &mol->rings[r];
-        ring->aromatic = ring_finder_is_aromatic_ring(mol, ring);
-    }
-
-    /* Update atom and bond aromaticity based on rings */
-    for (int r = 0; r < mol->num_rings; r++) {
-        const ring_t* ring = &mol->rings[r];
-
-        if (ring->aromatic) {
-            /* Mark all atoms in ring as aromatic */
-            for (int i = 0; i < ring->size; i++) {
-                mol->atoms[ring->atoms[i]].aromatic = true;
-            }
-
-            /* Mark all bonds in ring as aromatic */
-            for (int i = 0; i < ring->size; i++) {
-                if (ring->bonds[i] >= 0) {
-                    mol->bonds[ring->bonds[i]].aromatic = true;
-                    mol->bonds[ring->bonds[i]].type = BOND_AROMATIC;
-                }
-            }
-        }
-    }
-
-    return CCHEM_OK;
+    return molecule_perceive_aromaticity(mol);
 }

@@ -2,8 +2,7 @@
  * @file test_descriptors.c
  * @brief Comprehensive tests for molecular descriptors
  *
- * Tests all 52 count-based descriptors with known molecules
- * to verify correct computation from parsed SMILES.
+ * Check counts against known molecules and alternate SMILES encodings.
  */
 
 #include <stdio.h>
@@ -135,6 +134,13 @@ TEST(hydrogen_count) {
     ASSERT_EQ(get_desc_value("C=C", "HydrogenCount"), 4);
     /* Ethyne C2H2: 2 H */
     ASSERT_EQ(get_desc_value("C#C", "HydrogenCount"), 2);
+    ASSERT_EQ(get_desc_value("[HH]", "HydrogenCount"), 2);
+    ASSERT_EQ(get_desc_value("[2HH]", "HydrogenCount"), 2);
+    ASSERT_EQ(get_desc_value("[2HH]", "ExplicitHCount"), 1);
+    ASSERT_EQ(get_desc_value("[H][H]", "ExplicitHCount"), 2);
+    ASSERT_EQ(get_desc_value("[2H]O[2H]", "HydrogenCount"), 2);
+    ASSERT_EQ(get_desc_value("[2H]O[2H]", "ExplicitHCount"), 2);
+    ASSERT_EQ(get_desc_value("[NH4+]", "ExplicitHCount"), 0);
 
     tests_passed++;
 }
@@ -413,7 +419,7 @@ TEST(ring_size_counts) {
 
     /* 5-membered ring */
     ASSERT_EQ(get_desc_value("C1CCCC1", "Ring5Count"), 1);
-    ASSERT_EQ(get_desc_value("c1cccc1", "Ring5Count"), 1);  /* Cyclopentadienyl */
+    ASSERT_EQ(get_desc_value("[cH-]1cccc1", "Ring5Count"), 1);  /* Cyclopentadienyl */
 
     /* 6-membered ring */
     ASSERT_EQ(get_desc_value("c1ccccc1", "Ring6Count"), 1);
@@ -485,6 +491,30 @@ TEST(quaternary_carbon_count) {
     ASSERT_EQ(get_desc_value("CC(C)C", "QuaternaryCarbonCount"), 0);  /* Only 3 heavy neighbors */
     /* Neopentane: 1 quaternary */
     ASSERT_EQ(get_desc_value("CC(C)(C)C", "QuaternaryCarbonCount"), 1);
+    ASSERT_EQ(get_desc_value("CC(C)(C)C(C)(C)C", "QuaternaryCarbonCount"), 2);
+    ASSERT_EQ(get_desc_value("CC(C)(C)O", "QuaternaryCarbonCount"), 0);
+    ASSERT_EQ(get_desc_value("ClC(Cl)(Cl)Cl", "QuaternaryCarbonCount"), 0);
+    ASSERT_EQ(get_desc_value("ClC(Cl)(Cl)Cl", "Degree4AtomCount"), 1);
+    ASSERT_EQ(get_desc_value("OC(F)(Cl)Br", "QuaternaryCarbonCount"), 0);
+
+    tests_passed++;
+}
+
+TEST(functional_group_boundaries) {
+    ASSERT_EQ(get_desc_value("N#CC#N", "NitrileCount"), 2);
+    ASSERT_EQ(get_desc_value("C#N", "NitrileCount"), 1);
+    ASSERT_EQ(get_desc_value("NC#N", "NitrileCount"), 1);
+    ASSERT_EQ(get_desc_value("C[N+]#[C-]", "NitrileCount"), 0);
+    ASSERT_EQ(get_desc_value("[C-]#N", "NitrileCount"), 0);
+    ASSERT_EQ(get_desc_value("[C-]#N", "TripleBondCount"), 1);
+    ASSERT_EQ(get_desc_value("C=C(O)O", "EnolCount"), 2);
+    ASSERT_EQ(get_desc_value("Oc1ccccc1", "EnolCount"), 0);
+    ASSERT_EQ(get_desc_value("C1OCO1", "AcetalCount"), 2);
+    ASSERT_EQ(get_desc_value("O=C1CO1", "LactoneCount"), 1);
+    ASSERT_EQ(get_desc_value("CC=NN", "HydrazoneCount"), 1);
+    ASSERT_EQ(get_desc_value("C1=NN=1", "HydrazoneCount"), 0);
+    ASSERT_EQ(get_desc_value("CC=NO", "OximeCount"), 1);
+    ASSERT_EQ(get_desc_value("O=C=NO", "OximeCount"), 0);
 
     tests_passed++;
 }
@@ -493,9 +523,14 @@ TEST(bridgehead_spiro_count) {
     /* Simple ring: no bridgehead */
     ASSERT_EQ(get_desc_value("c1ccccc1", "BridgeheadAtomCount"), 0);
 
-    /* Naphthalene: 2 bridgeheads (shared atoms) */
-    int64_t bridgeheads = get_desc_value("c1ccc2ccccc2c1", "BridgeheadAtomCount");
-    ASSERT_EQ(bridgeheads, 2);
+    /* A shared edge (naphthalene), a bridge (norbornane), a spiro center. */
+    ASSERT_EQ(get_desc_value("c1ccc2ccccc2c1", "BridgeheadAtomCount"), 0);
+    ASSERT_EQ(get_desc_value("c1ccc2ccccc2c1", "FusedRingBonds"), 1);
+    ASSERT_EQ(get_desc_value("C1CC2CCC1C2", "BridgeheadAtomCount"), 2);
+    ASSERT_EQ(get_desc_value("C1CC2(CC1)CCC2", "SpiroAtomCount"), 1);
+    ASSERT_EQ(get_desc_value("C1CC2(CC1)CCC2", "BridgeheadAtomCount"), 0);
+    ASSERT_EQ(get_desc_value("C1C2CC3CC1CC(C2)C3", "BridgeheadAtomCount"), 4);
+    ASSERT_EQ(get_desc_value("C12C3C4C1C1C2C3C41", "BridgeheadAtomCount"), 0);
 
     tests_passed++;
 }
@@ -516,7 +551,7 @@ TEST(hbond_donor_count) {
 TEST(hbond_acceptor_count) {
     ASSERT_EQ(get_desc_value("C", "HBondAcceptorCount"), 0);
     ASSERT_EQ(get_desc_value("CO", "HBondAcceptorCount"), 1);  /* O is acceptor */
-    ASSERT_EQ(get_desc_value("CC(=O)O", "HBondAcceptorCount"), 2);  /* 2 O's */
+    ASSERT_EQ(get_desc_value("CC(=O)O", "HBondAcceptorCount"), 1);  /* Acid OH is not an acceptor */
     ASSERT_EQ(get_desc_value("c1ccncc1", "HBondAcceptorCount"), 1);  /* Pyridine N */
 
     tests_passed++;
@@ -569,6 +604,25 @@ TEST(chiral_center_count) {
 TEST(stereo_double_bond_count) {
     /* Non-stereo double bond */
     ASSERT_EQ(get_desc_value("C=C", "StereoDoubleBondCount"), 0);
+    ASSERT_EQ(get_desc_value("C/C=C/C", "StereoDoubleBondCount"), 1);
+    ASSERT_EQ(get_desc_value("C/C=C(\\C)C", "StereoDoubleBondCount"), 0);
+    ASSERT_EQ(get_desc_value("C/C=C1\\C[C@@H]2CC[C@H](C1)N2", "StereoDoubleBondCount"), 1);
+
+    tests_passed++;
+}
+
+TEST(stereo_substituents) {
+    /* A central carbon can be stereogenic if its two arms are independently
+     * configurable or differ in configuration. */
+    ASSERT_EQ(get_desc_value("C/C=C/C(O)/C=C/C", "StereocenterCount"), 2);
+    ASSERT_EQ(get_desc_value("C/C=C/C(O)/C=C\\C", "StereocenterCount"), 3);
+    ASSERT_EQ(get_desc_value("CC=CC(O)C=CC", "StereocenterCount"), 3);
+    ASSERT_EQ(get_desc_value("C[C@H](O)C(O)[C@H](O)C", "StereocenterCount"), 3);
+    ASSERT_EQ(get_desc_value("C[C@H](O)C(O)[C@@H](O)C", "StereocenterCount"), 2);
+    ASSERT_EQ(get_desc_value("CC(O)C(O)C(O)C", "StereocenterCount"), 3);
+    ASSERT_EQ(get_desc_value("[C@H](F)(C)C(O)[C@@H](F)C", "StereocenterCount"), 2);
+    ASSERT_EQ(get_desc_value("CC(C)=N", "StereocenterCount"), 0);
+    ASSERT_EQ(get_desc_value("CC=N", "StereocenterCount"), 1);
 
     tests_passed++;
 }
@@ -734,6 +788,7 @@ int main(void) {
     RUN_TEST(terminal_atom_count);
     RUN_TEST(branch_point_count);
     RUN_TEST(quaternary_carbon_count);
+    RUN_TEST(functional_group_boundaries);
     RUN_TEST(bridgehead_spiro_count);
 
     /* H-bond tests */
@@ -749,6 +804,7 @@ int main(void) {
     printf("\nStereochemistry:\n");
     RUN_TEST(chiral_center_count);
     RUN_TEST(stereo_double_bond_count);
+    RUN_TEST(stereo_substituents);
 
     /* Fragment tests */
     printf("\nFragments:\n");

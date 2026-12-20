@@ -26,9 +26,16 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
-#include "cchem/utils/descriptors.h"
+#include "cache.h"
 #include "cchem/canonicalizer/molecule.h"
 #include "cchem/canonicalizer/atom.h"
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define MOMENTS_HAVE_NEON 1
+#else
+#define MOMENTS_HAVE_NEON 0
+#endif
 
 /* Number of statistics per property */
 #define NUM_STATS 6
@@ -45,119 +52,7 @@
 /* Number of bins for entropy calculation */
 #define NUM_ENTROPY_BINS 10
 
-/* ============================================================================
- * Atomic Property Tables (from standard references)
- * ============================================================================ */
-
-/* Atomic Mass (Da) */
-static const double PROP_MASS[] = {
-    [ELEM_H]  = 1.008,   [ELEM_C]  = 12.011,  [ELEM_N]  = 14.007,
-    [ELEM_O]  = 15.999,  [ELEM_F]  = 18.998,  [ELEM_P]  = 30.974,
-    [ELEM_S]  = 32.065,  [ELEM_Cl] = 35.453,  [ELEM_Br] = 79.904,
-    [ELEM_I]  = 126.904, [ELEM_Si] = 28.086,  [ELEM_B]  = 10.811,
-    [ELEM_Se] = 78.96,   [ELEM_As] = 74.922,  [ELEM_Li] = 6.941,
-    [ELEM_Na] = 22.990,  [ELEM_K]  = 39.098,  [ELEM_Mg] = 24.305,
-    [ELEM_Ca] = 40.078,  [ELEM_Zn] = 65.380,  [ELEM_Fe] = 55.845,
-    [ELEM_Cu] = 63.546,
-};
-
-/* Pauling Electronegativity */
-static const double PROP_EN[] = {
-    [ELEM_H]  = 2.20,  [ELEM_C]  = 2.55,  [ELEM_N]  = 3.04,
-    [ELEM_O]  = 3.44,  [ELEM_F]  = 3.98,  [ELEM_P]  = 2.19,
-    [ELEM_S]  = 2.58,  [ELEM_Cl] = 3.16,  [ELEM_Br] = 2.96,
-    [ELEM_I]  = 2.66,  [ELEM_Si] = 1.90,  [ELEM_B]  = 2.04,
-    [ELEM_Se] = 2.55,  [ELEM_As] = 2.18,  [ELEM_Li] = 0.98,
-    [ELEM_Na] = 0.93,  [ELEM_K]  = 0.82,  [ELEM_Mg] = 1.31,
-    [ELEM_Ca] = 1.00,  [ELEM_Zn] = 1.65,  [ELEM_Fe] = 1.83,
-    [ELEM_Cu] = 1.90,
-};
-
-/* Atomic Polarizability (Å³) */
-static const double PROP_POL[] = {
-    [ELEM_H]  = 0.667, [ELEM_C]  = 1.76,  [ELEM_N]  = 1.10,
-    [ELEM_O]  = 0.802, [ELEM_F]  = 0.557, [ELEM_P]  = 3.63,
-    [ELEM_S]  = 2.90,  [ELEM_Cl] = 2.18,  [ELEM_Br] = 3.05,
-    [ELEM_I]  = 4.70,  [ELEM_Si] = 5.38,  [ELEM_B]  = 3.03,
-    [ELEM_Se] = 3.77,  [ELEM_As] = 4.31,  [ELEM_Li] = 24.3,
-    [ELEM_Na] = 24.1,  [ELEM_K]  = 43.4,  [ELEM_Mg] = 10.6,
-    [ELEM_Ca] = 22.8,  [ELEM_Zn] = 5.75,  [ELEM_Fe] = 8.4,
-    [ELEM_Cu] = 6.2,
-};
-
-/* First Ionization Potential (eV) */
-static const double PROP_IP[] = {
-    [ELEM_H]  = 13.598, [ELEM_C]  = 11.260, [ELEM_N]  = 14.534,
-    [ELEM_O]  = 13.618, [ELEM_F]  = 17.422, [ELEM_P]  = 10.486,
-    [ELEM_S]  = 10.360, [ELEM_Cl] = 12.967, [ELEM_Br] = 11.814,
-    [ELEM_I]  = 10.451, [ELEM_Si] = 8.151,  [ELEM_B]  = 8.298,
-    [ELEM_Se] = 9.752,  [ELEM_As] = 9.815,  [ELEM_Li] = 5.392,
-    [ELEM_Na] = 5.139,  [ELEM_K]  = 4.341,  [ELEM_Mg] = 7.646,
-    [ELEM_Ca] = 6.113,  [ELEM_Zn] = 9.394,  [ELEM_Fe] = 7.902,
-    [ELEM_Cu] = 7.726,
-};
-
-/* Electron Affinity (eV) */
-static const double PROP_EA[] = {
-    [ELEM_H]  = 0.754,  [ELEM_C]  = 1.262,  [ELEM_N]  = -0.07,
-    [ELEM_O]  = 1.461,  [ELEM_F]  = 3.401,  [ELEM_P]  = 0.746,
-    [ELEM_S]  = 2.077,  [ELEM_Cl] = 3.612,  [ELEM_Br] = 3.364,
-    [ELEM_I]  = 3.059,  [ELEM_Si] = 1.389,  [ELEM_B]  = 0.277,
-    [ELEM_Se] = 2.021,  [ELEM_As] = 0.804,  [ELEM_Li] = 0.618,
-    [ELEM_Na] = 0.548,  [ELEM_K]  = 0.501,  [ELEM_Mg] = 0.0,
-    [ELEM_Ca] = 0.024,  [ELEM_Zn] = 0.0,    [ELEM_Fe] = 0.151,
-    [ELEM_Cu] = 1.235,
-};
-
-/* Van der Waals Volume (Å³) */
-static const double PROP_VDW[] = {
-    [ELEM_H]  = 7.24,   [ELEM_C]  = 20.58,  [ELEM_N]  = 15.60,
-    [ELEM_O]  = 14.71,  [ELEM_F]  = 13.31,  [ELEM_P]  = 24.43,
-    [ELEM_S]  = 24.43,  [ELEM_Cl] = 22.45,  [ELEM_Br] = 26.52,
-    [ELEM_I]  = 32.52,  [ELEM_Si] = 38.79,  [ELEM_B]  = 17.87,
-    [ELEM_Se] = 28.73,  [ELEM_As] = 26.52,  [ELEM_Li] = 22.28,
-    [ELEM_Na] = 38.79,  [ELEM_K]  = 76.73,  [ELEM_Mg] = 25.08,
-    [ELEM_Ca] = 53.81,  [ELEM_Zn] = 21.19,  [ELEM_Fe] = 25.72,
-    [ELEM_Cu] = 25.72,
-};
-
-/* Valence Electrons */
-static const double PROP_VAL[] = {
-    [ELEM_H]  = 1,  [ELEM_C]  = 4,  [ELEM_N]  = 5,
-    [ELEM_O]  = 6,  [ELEM_F]  = 7,  [ELEM_P]  = 5,
-    [ELEM_S]  = 6,  [ELEM_Cl] = 7,  [ELEM_Br] = 7,
-    [ELEM_I]  = 7,  [ELEM_Si] = 4,  [ELEM_B]  = 3,
-    [ELEM_Se] = 6,  [ELEM_As] = 5,  [ELEM_Li] = 1,
-    [ELEM_Na] = 1,  [ELEM_K]  = 1,  [ELEM_Mg] = 2,
-    [ELEM_Ca] = 2,  [ELEM_Zn] = 2,  [ELEM_Fe] = 2,
-    [ELEM_Cu] = 1,
-};
-
-/* Default values for each property */
-static const double PROP_DEFAULTS[] = {
-    12.011,  /* Mass - carbon */
-    2.55,    /* EN - carbon */
-    1.76,    /* Pol - carbon */
-    11.26,   /* IP - carbon */
-    1.26,    /* EA - carbon */
-    20.58,   /* VdW - carbon */
-    4.0,     /* Val - carbon */
-};
-
-/* Property tables array */
-static const double* PROP_TABLES[] = {
-    PROP_MASS, PROP_EN, PROP_POL, PROP_IP, PROP_EA, PROP_VDW, PROP_VAL
-};
-
-/* ============================================================================
- * Helper Functions
- * ============================================================================ */
-
-static inline double get_property(element_t elem, int prop_idx) {
-    if (elem <= 0 || elem >= 128) return PROP_DEFAULTS[prop_idx];
-    double v = PROP_TABLES[prop_idx][elem];
-    return (v != 0.0 || elem == ELEM_C) ? v : PROP_DEFAULTS[prop_idx];
-}
+#include "properties.h"
 
 /* Comparison function for qsort */
 static int compare_doubles(const void* a, const void* b) {
@@ -172,29 +67,61 @@ static int compare_doubles(const void* a, const void* b) {
  * Statistical Functions
  * ============================================================================ */
 
-/* Compute skewness (3rd standardized moment) */
-static double compute_skewness(const double* values, int n, double mean, double std) {
-    if (n < 3 || std < 1e-10) return 0.0;
-
-    double sum = 0.0;
-    for (int i = 0; i < n; i++) {
-        double z = (values[i] - mean) / std;
-        sum += z * z * z;
+/* Fast sort: insertion sort for <= 48 elements avoids qsort callback overhead. */
+static void sort_doubles(double* arr, int n) {
+    if (n <= 48) {
+        for (int i = 1; i < n; i++) {
+            double x = arr[i];
+            int j = i - 1;
+            while (j >= 0 && arr[j] > x) { arr[j + 1] = arr[j]; j--; }
+            arr[j + 1] = x;
+        }
+    } else {
+        qsort(arr, (size_t)n, sizeof(double), compare_doubles);
     }
-    return sum / n;
 }
 
-/* Compute excess kurtosis (4th standardized moment - 3) */
-static double compute_kurtosis(const double* values, int n, double mean, double std) {
-    if (n < 4 || std < 1e-10) return 0.0;
-
-    double sum = 0.0;
-    for (int i = 0; i < n; i++) {
-        double z = (values[i] - mean) / std;
-        double z2 = z * z;
-        sum += z2 * z2;
+/* Fused single-pass NEON variance + 3rd + 4th central moments (eliminates 2
+ * extra passes and 2*n divisions per property). */
+static void compute_central_moments(const double* restrict vals, int n, double mean,
+                                    double* out_std, double* out_skew, double* out_kurt) {
+    double m2 = 0.0, m3 = 0.0, m4 = 0.0;
+    int i = 0;
+#if MOMENTS_HAVE_NEON
+    float64x2_t vmu = vdupq_n_f64(mean);
+    float64x2_t s2 = vdupq_n_f64(0.0);
+    float64x2_t s3 = vdupq_n_f64(0.0);
+    float64x2_t s4 = vdupq_n_f64(0.0);
+    for (; i + 1 < n; i += 2) {
+        float64x2_t d  = vsubq_f64(vld1q_f64(vals + i), vmu);
+        float64x2_t d2 = vmulq_f64(d, d);
+        s2 = vaddq_f64(s2, d2);
+        s3 = vfmaq_f64(s3, d2, d);
+        s4 = vfmaq_f64(s4, d2, d2);
     }
-    return (sum / n) - 3.0;  /* Excess kurtosis */
+    m2 = vaddvq_f64(s2);
+    m3 = vaddvq_f64(s3);
+    m4 = vaddvq_f64(s4);
+#endif
+    for (; i < n; i++) {
+        double d = vals[i] - mean;
+        double d2 = d * d;
+        m2 += d2;
+        m3 += d2 * d;
+        m4 += d2 * d2;
+    }
+    double var = m2 / (double)n;
+    double std = sqrt(var);
+    *out_std = std;
+    if (std < 1e-10) {
+        *out_skew = 0.0;
+        *out_kurt = 0.0;
+    } else {
+        double inv_std = 1.0 / std;
+        double inv_var = inv_std * inv_std;
+        *out_skew = (n >= 3) ? (m3 / (double)n) * (inv_var * inv_std) : 0.0;
+        *out_kurt = (n >= 2) ? (m4 / (double)n) * (inv_var * inv_var) - 3.0 : 0.0;
+    }
 }
 
 /* Compute median from sorted array */
@@ -235,7 +162,11 @@ static double compute_entropy(const double* values, int n, double min_val, doubl
     double bin_width = (max_val - min_val) / NUM_ENTROPY_BINS;
 
     for (int i = 0; i < n; i++) {
-        int bin = (int)((values[i] - min_val) / bin_width);
+        /* Interior bins are closed on the left. Dividing first can
+         * put an exact boundary just below its integer bin number. */
+        double position = (values[i] - min_val) / bin_width;
+        double boundary = round(position);
+        int bin = (int)(fabs(position - boundary) < 1e-12 ? boundary : position);
         if (bin >= NUM_ENTROPY_BINS) bin = NUM_ENTROPY_BINS - 1;
         if (bin < 0) bin = 0;
         bins[bin]++;
@@ -254,16 +185,31 @@ static double compute_entropy(const double* values, int n, double min_val, doubl
     return max_entropy > 0 ? entropy / max_entropy : 0.0;
 }
 
-/* Compute Gini coefficient */
+/* Compute Gini coefficient (NEON-vectorized linear rank weighting) */
 static double compute_gini(const double* sorted, int n) {
     if (n <= 1) return 0.0;
 
+    double shift = fmin(0.0, sorted[0]);
     double sum = 0.0;
     double total = 0.0;
-
-    for (int i = 0; i < n; i++) {
-        /* Shift values to be non-negative for Gini */
-        double v = sorted[i] - sorted[0] + 1.0;
+    int i = 0;
+#if MOMENTS_HAVE_NEON
+    float64x2_t vshift = vdupq_n_f64(shift);
+    float64x2_t vw = vsetq_lane_f64(3.0 - (double)n, vdupq_n_f64(1.0 - (double)n), 1);
+    float64x2_t vstep = vdupq_n_f64(4.0);
+    float64x2_t vsum = vdupq_n_f64(0.0);
+    float64x2_t vtot = vdupq_n_f64(0.0);
+    for (; i + 1 < n; i += 2) {
+        float64x2_t v = vsubq_f64(vld1q_f64(sorted + i), vshift);
+        vsum = vfmaq_f64(vsum, vw, v);
+        vtot = vaddq_f64(vtot, v);
+        vw   = vaddq_f64(vw, vstep);
+    }
+    sum = vaddvq_f64(vsum);
+    total = vaddvq_f64(vtot);
+#endif
+    for (; i < n; i++) {
+        double v = sorted[i] - shift;
         sum += (2.0 * (i + 1) - n - 1) * v;
         total += v;
     }
@@ -291,72 +237,63 @@ int descriptors_compute_moments_all(const molecule_t* mol, descriptor_value_t* v
 
     if (n_heavy == 0) return NUM_MOMENTS_DESCRIPTORS;
 
-    /* Allocate arrays - use size_t to avoid overflow warnings */
     size_t n = (size_t)n_heavy;
-    size_t arr_size = n * sizeof(double);
-    bool heap_alloc = (n_heavy > MAX_ATOMS_STACK);
-    double* prop_values;
-    double* sorted;
+    double stack_buf[(NUM_PROPERTIES + 1) * MAX_ATOMS_STACK];
+    double* buf = (n_heavy <= MAX_ATOMS_STACK)
+        ? stack_buf
+        : (double*)malloc((size_t)(NUM_PROPERTIES + 1) * n * sizeof(double));
+    if (!buf) return -1;
 
-    if (heap_alloc) {
-        prop_values = (double*)malloc(arr_size);
-        sorted = (double*)malloc(arr_size);
-        if (!prop_values || !sorted) {
-            free(prop_values);
-            free(sorted);
-            return -1;
+    double* sorted = buf + (size_t)NUM_PROPERTIES * n;
+    double sums[NUM_PROPERTIES] = {0};
+    double mins[NUM_PROPERTIES], maxs[NUM_PROPERTIES];
+    for (int p = 0; p < NUM_PROPERTIES; p++) {
+        mins[p] = 1e30;
+        maxs[p] = -1e30;
+    }
+
+    /* Single pass over all heavy atoms collecting all 7 property arrays */
+    int idx = 0;
+    for (int i = 0; i < mol->num_atoms; i++) {
+        const atom_t* a = &mol->atoms[i];
+        if (a->element == ELEM_H) continue;
+        const elem_props_t* ep = get_elem_props(a->element);
+        double pv[NUM_PROPERTIES] = {
+            atom_mass(a, false), ep->en, ep->polz, ep->ie, ep->ea, ep->vdw, ep->val
+        };
+        for (int p = 0; p < NUM_PROPERTIES; p++) {
+            double v = pv[p];
+            buf[(size_t)p * n + (size_t)idx] = v;
+            sums[p] += v;
+            if (v < mins[p]) mins[p] = v;
+            if (v > maxs[p]) maxs[p] = v;
         }
-    } else {
-        prop_values = (double*)alloca(arr_size);
-        sorted = (double*)alloca(arr_size);
+        idx++;
     }
 
     int out_idx = 0;
-
-    /* Process each property */
     for (int p = 0; p < NUM_PROPERTIES; p++) {
-        /* Collect property values for heavy atoms */
-        int idx = 0;
-        double sum = 0.0;
-        double min_val = 1e30, max_val = -1e30;
-
-        for (int i = 0; i < mol->num_atoms; i++) {
-            if (mol->atoms[i].element != ELEM_H) {
-                double v = get_property(mol->atoms[i].element, p);
-                prop_values[idx++] = v;
-                sum += v;
-                if (v < min_val) min_val = v;
-                if (v > max_val) max_val = v;
-            }
+        const double* pv = buf + (size_t)p * n;
+        if (!isfinite(sums[p])) {
+            for (int j = 0; j < NUM_STATS; j++) values[out_idx++].d = NAN;
+            continue;
         }
+        double mean = sums[p] / (double)n;
+        double std = 0.0, skew = 0.0, kurt = 0.0;
+        compute_central_moments(pv, n_heavy, mean, &std, &skew, &kurt);
 
-        /* Compute mean and std */
-        double mean = sum / (double)n;
-        double var_sum = 0.0;
-        for (size_t i = 0; i < n; i++) {
-            double diff = prop_values[i] - mean;
-            var_sum += diff * diff;
-        }
-        double std = sqrt(var_sum / (double)n);
+        memcpy(sorted, pv, n * sizeof(double));
+        sort_doubles(sorted, n_heavy);
 
-        /* Create sorted copy for quantile-based stats */
-        for (size_t i = 0; i < n; i++) sorted[i] = prop_values[i];
-        qsort(sorted, n, sizeof(double), compare_doubles);
-
-        /* Compute statistics */
-        values[out_idx++].d = compute_skewness(prop_values, n_heavy, mean, std);
-        values[out_idx++].d = compute_kurtosis(prop_values, n_heavy, mean, std);
+        values[out_idx++].d = skew;
+        values[out_idx++].d = kurt;
         values[out_idx++].d = compute_median(sorted, n_heavy);
         values[out_idx++].d = compute_iqr(sorted, n_heavy);
-        values[out_idx++].d = compute_entropy(prop_values, n_heavy, min_val, max_val);
+        values[out_idx++].d = compute_entropy(pv, n_heavy, mins[p], maxs[p]);
         values[out_idx++].d = compute_gini(sorted, n_heavy);
     }
 
-    if (heap_alloc) {
-        free(prop_values);
-        free(sorted);
-    }
-
+    if (buf != stack_buf) free(buf);
     return NUM_MOMENTS_DESCRIPTORS;
 }
 
@@ -364,25 +301,11 @@ int descriptors_compute_moments_all(const molecule_t* mol, descriptor_value_t* v
  * Individual Descriptor Functions with Caching
  * ============================================================================ */
 
-static _Thread_local const molecule_t* moments_cached_mol = NULL;
-static _Thread_local uint64_t moments_cached_gen = 0;
-static _Thread_local descriptor_value_t moments_cached_values[NUM_MOMENTS_DESCRIPTORS];
-
-static inline void ensure_moments_computed(const molecule_t* mol) {
-    uint64_t current_gen = descriptor_cache_generation();
-    if (moments_cached_mol != mol || moments_cached_gen != current_gen) {
-        descriptors_compute_moments_all(mol, moments_cached_values);
-        moments_cached_mol = mol;
-        moments_cached_gen = current_gen;
-    }
-}
+DEFINE_DESCRIPTOR_CACHE(descriptors_compute_moments_all, NUM_MOMENTS_DESCRIPTORS)
 
 #define DEFINE_MOMENTS_FUNC(name, idx) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_moments_computed(mol); \
-    value->d = moments_cached_values[idx].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, idx, value); \
 }
 
 /* Mass moments: idx 0-5 */

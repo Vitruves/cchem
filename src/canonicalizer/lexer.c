@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <ctype.h>
 #include <stdint.h>
+#include <limits.h>
 #include "cchem/canonicalizer/lexer.h"
 
 /* Lookup tables for fast character classification (avoid branches) */
@@ -54,33 +55,6 @@ static inline void lexer_advance_by(lexer_t* lexer, size_t n) {
     size_t advance = (n < remaining) ? n : remaining;
     lexer->pos += advance;
     lexer->column += advance;
-}
-
-/* Parse element from symbol */
-static element_t parse_element(const char* symbol, bool* aromatic) {
-    *aromatic = false;
-
-    /* Check for aromatic lowercase */
-    if (islower(symbol[0])) {
-        *aromatic = true;
-        char upper[4];
-        upper[0] = toupper(symbol[0]);
-        upper[1] = symbol[1];
-        upper[2] = symbol[2];
-        upper[3] = '\0';
-
-        /* Special case: 'c' not 'C' */
-        if (strcmp(upper, "C") == 0) return ELEM_C;
-        if (strcmp(upper, "N") == 0) return ELEM_N;
-        if (strcmp(upper, "O") == 0) return ELEM_O;
-        if (strcmp(upper, "S") == 0) return ELEM_S;
-        if (strcmp(upper, "P") == 0) return ELEM_P;
-        if (strcmp(upper, "B") == 0) return ELEM_B;
-        if (strcmp(upper, "Se") == 0) return ELEM_Se;
-        if (strcmp(upper, "As") == 0) return ELEM_As;
-    }
-
-    return element_from_symbol(symbol);
 }
 
 /* Parse organic subset atom */
@@ -142,6 +116,20 @@ static cchem_status_t lexer_parse_organic_atom(lexer_t* lexer, token_t* token) {
     return CCHEM_OK;
 }
 
+/* Accumulate without overflowing before the range check. */
+static bool lexer_number(lexer_t* lexer, int limit, int* value) {
+    if (!isdigit((unsigned char)lexer_current(lexer))) return false;
+    int n = 0;
+    while (isdigit((unsigned char)lexer_current(lexer))) {
+        int digit = lexer_current(lexer) - '0';
+        if (n > limit / 10 || (n == limit / 10 && digit > limit % 10)) return false;
+        n = n * 10 + digit;
+        lexer_advance(lexer);
+    }
+    *value = n;
+    return true;
+}
+
 /* Parse bracket atom [xxx] */
 static cchem_status_t lexer_parse_bracket_atom(lexer_t* lexer, token_t* token) {
     token->type = TOKEN_ATOM_BRACKET;
@@ -163,10 +151,7 @@ static cchem_status_t lexer_parse_bracket_atom(lexer_t* lexer, token_t* token) {
     /* Parse isotope number (optional) */
     if (isdigit(lexer_current(lexer))) {
         int isotope = 0;
-        while (isdigit(lexer_current(lexer))) {
-            isotope = isotope * 10 + (lexer_current(lexer) - '0');
-            lexer_advance(lexer);
-        }
+        if (!lexer_number(lexer, 999, &isotope)) goto bad_number;
         token->data.atom.isotope = isotope;
     }
 
@@ -206,17 +191,19 @@ static cchem_status_t lexer_parse_bracket_atom(lexer_t* lexer, token_t* token) {
         symbol[sym_len++] = c;
         lexer_advance(lexer);
 
-        /* Check for 'se' or 'as' */
-        if ((c == 's' && lexer_current(lexer) == 'e') ||
-            (c == 'a' && lexer_current(lexer) == 's')) {
+        /* Two-letter aromatic symbols require brackets. */
+        char next = lexer_current(lexer);
+        if ((c == 's' && (next == 'e' || next == 'i')) ||
+            (c == 'a' && next == 's') || (c == 't' && next == 'e')) {
             symbol[sym_len++] = lexer_current(lexer);
             lexer_advance(lexer);
         }
         symbol[sym_len] = '\0';
 
-        /* Convert to element */
-        bool aromatic;
-        token->data.atom.element = parse_element(symbol, &aromatic);
+        if (sym_len == 2 || is_organic_subset_start(c)) {
+            char upper[] = {(char)toupper(c), symbol[1], '\0'};
+            token->data.atom.element = element_from_symbol(upper);
+        }
         if (token->data.atom.element == ELEM_UNKNOWN) {
             snprintf(lexer->error_msg, sizeof(lexer->error_msg),
                     "Unknown aromatic element '%s' at position %zu", symbol, start_pos);
@@ -244,50 +231,37 @@ static cchem_status_t lexer_parse_bracket_atom(lexer_t* lexer, token_t* token) {
             if (lexer_current(lexer) == 'H') {
                 lexer_advance(lexer);
                 int cls = 0;
-                while (isdigit(lexer_current(lexer))) {
-                    cls = cls * 10 + (lexer_current(lexer) - '0');
-                    lexer_advance(lexer);
-                }
+                if (!lexer_number(lexer, 2, &cls) || !cls) goto bad_number;
                 token->data.atom.chirality = (cls == 1) ? CHIRALITY_TH1 : CHIRALITY_TH2;
                 token->data.atom.chirality_class = cls;
             } else if (lexer_current(lexer) == 'B') {
                 lexer_advance(lexer);
                 int cls = 0;
-                while (isdigit(lexer_current(lexer))) {
-                    cls = cls * 10 + (lexer_current(lexer) - '0');
-                    lexer_advance(lexer);
-                }
+                if (!lexer_number(lexer, 20, &cls) || !cls) goto bad_number;
                 token->data.atom.chirality = CHIRALITY_TB1;
                 token->data.atom.chirality_class = cls;
+            } else {
+                goto bad_number;
             }
         } else if (lexer_current(lexer) == 'A' && lexer_peek_at(lexer, 1) == 'L') {
             /* @AL1, @AL2 */
             lexer_advance_by(lexer, 2);
             int cls = 0;
-            while (isdigit(lexer_current(lexer))) {
-                cls = cls * 10 + (lexer_current(lexer) - '0');
-                lexer_advance(lexer);
-            }
+            if (!lexer_number(lexer, 2, &cls) || !cls) goto bad_number;
             token->data.atom.chirality = (cls == 1) ? CHIRALITY_AL1 : CHIRALITY_AL2;
             token->data.atom.chirality_class = cls;
         } else if (lexer_current(lexer) == 'S' && lexer_peek_at(lexer, 1) == 'P') {
             /* @SP1, @SP2, @SP3 */
             lexer_advance_by(lexer, 2);
             int cls = 0;
-            while (isdigit(lexer_current(lexer))) {
-                cls = cls * 10 + (lexer_current(lexer) - '0');
-                lexer_advance(lexer);
-            }
+            if (!lexer_number(lexer, 3, &cls) || !cls) goto bad_number;
             token->data.atom.chirality = CHIRALITY_SP1 + cls - 1;
             token->data.atom.chirality_class = cls;
         } else if (lexer_current(lexer) == 'O' && lexer_peek_at(lexer, 1) == 'H') {
             /* @OH1-30 */
             lexer_advance_by(lexer, 2);
             int cls = 0;
-            while (isdigit(lexer_current(lexer))) {
-                cls = cls * 10 + (lexer_current(lexer) - '0');
-                lexer_advance(lexer);
-            }
+            if (!lexer_number(lexer, 30, &cls) || !cls) goto bad_number;
             token->data.atom.chirality = CHIRALITY_OH1;
             token->data.atom.chirality_class = cls;
         } else {
@@ -302,10 +276,7 @@ static cchem_status_t lexer_parse_bracket_atom(lexer_t* lexer, token_t* token) {
         lexer_advance(lexer);
         if (isdigit(lexer_current(lexer))) {
             int h = 0;
-            while (isdigit(lexer_current(lexer))) {
-                h = h * 10 + (lexer_current(lexer) - '0');
-                lexer_advance(lexer);
-            }
+            if (!lexer_number(lexer, MAX_BRACKET_H, &h)) goto bad_number;
             token->data.atom.h_count = h;
         } else {
             token->data.atom.h_count = 1;
@@ -320,14 +291,11 @@ static cchem_status_t lexer_parse_bracket_atom(lexer_t* lexer, token_t* token) {
         int charge = 1;
         if (isdigit(lexer_current(lexer))) {
             charge = 0;
-            while (isdigit(lexer_current(lexer))) {
-                charge = charge * 10 + (lexer_current(lexer) - '0');
-                lexer_advance(lexer);
-            }
+            if (!lexer_number(lexer, 15, &charge)) goto bad_number;
         } else {
             /* Count consecutive +/- signs */
             while (lexer_current(lexer) == (sign > 0 ? '+' : '-')) {
-                charge++;
+                if (++charge > 15) goto bad_number;
                 lexer_advance(lexer);
             }
         }
@@ -348,10 +316,7 @@ static cchem_status_t lexer_parse_bracket_atom(lexer_t* lexer, token_t* token) {
     if (lexer_current(lexer) == ':') {
         lexer_advance(lexer);
         int cls = 0;
-        while (isdigit(lexer_current(lexer))) {
-            cls = cls * 10 + (lexer_current(lexer) - '0');
-            lexer_advance(lexer);
-        }
+        if (!lexer_number(lexer, INT_MAX, &cls)) goto bad_number;
         token->data.atom.atom_class = cls;
     }
 
@@ -366,6 +331,12 @@ static cchem_status_t lexer_parse_bracket_atom(lexer_t* lexer, token_t* token) {
 
     token->length = (int)(lexer->pos - start_pos);
     return CCHEM_OK;
+
+bad_number:
+    lexer->has_error = true;
+    snprintf(lexer->error_msg, sizeof(lexer->error_msg),
+             "Invalid numeric field in bracket at position %zu", start_pos);
+    return CCHEM_ERROR_INVALID_SMILES;
 }
 
 /* Parse ring closure digit or %nn */
@@ -404,6 +375,9 @@ cchem_status_t lexer_init(lexer_t* lexer, const char* input) {
 
     lexer->input = input;
     lexer->input_len = strlen(input);
+    if (lexer->input_len > MAX_SMILES_LENGTH) return CCHEM_ERROR_INVALID_SMILES;
+    for (size_t i = 0; i < lexer->input_len; i++)
+        if ((unsigned char)input[i] > 127) return CCHEM_ERROR_INVALID_SMILES;
     lexer->pos = 0;
     lexer->line = 1;
     lexer->column = 1;
@@ -429,9 +403,15 @@ cchem_status_t lexer_next_token(lexer_t* lexer, token_t* token) {
 
     memset(token, 0, sizeof(token_t));
 
-    /* Skip whitespace */
-    while (lexer->pos < lexer->input_len && isspace(lexer_current(lexer))) {
+    /* Trim outside space, never concatenate tokens from different fields. */
+    size_t before_space = lexer->pos;
+    while (lexer->pos < lexer->input_len && isspace(lexer_current(lexer)))
         lexer_advance(lexer);
+    if (before_space && before_space != lexer->pos && lexer->pos < lexer->input_len) {
+        snprintf(lexer->error_msg, sizeof(lexer->error_msg),
+                 "Whitespace inside SMILES at position %zu", before_space);
+        lexer->has_error = true;
+        return CCHEM_ERROR_INVALID_SMILES;
     }
 
     /* Check for end of input */
@@ -482,7 +462,15 @@ cchem_status_t lexer_next_token(lexer_t* lexer, token_t* token) {
             case '$': token->type = TOKEN_BOND_QUAD; break;
             case ':': token->type = TOKEN_BOND_AROMATIC; break;
             case '/': token->type = TOKEN_BOND_UP; break;
-            case '\\': token->type = TOKEN_BOND_DOWN; break;
+            case '\\':
+                token->type = TOKEN_BOND_DOWN;
+                /* Accept an escaped backslash ("\\") as a single down-bond,
+                 * matching RDKit on SMILES tables where escaping doubled '\'. */
+                if (lexer_peek_at(lexer, 1) == '\\') {
+                    lexer_advance(lexer);
+                    token->length = 2;
+                }
+                break;
         }
         token->data.bond_type = bond_from_smiles_char(c);
         lexer_advance(lexer);

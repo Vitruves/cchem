@@ -21,169 +21,14 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
-#include "cchem/utils/descriptors.h"
+#include "cache.h"
 #include "cchem/canonicalizer/molecule.h"
 #include "cchem/canonicalizer/atom.h"
 #include "cchem/canonicalizer/bond.h"
 
 #define NUM_ESTATE_SUM_DESCRIPTORS 32
-#define MAX_ESTATE_ATOMS 512
-
-/* ============================================================================
- * Intrinsic State Values (Kier-Hall)
- * I = (2/N)^2 * delta_v + 1
- * where delta_v = valence electrons - H count
- * ============================================================================ */
-
-static const int PRINCIPAL_QUANTUM[] = {
-    [ELEM_H]  = 1, [ELEM_C]  = 2, [ELEM_N]  = 2, [ELEM_O]  = 2,
-    [ELEM_F]  = 2, [ELEM_Si] = 3, [ELEM_P]  = 3, [ELEM_S]  = 3,
-    [ELEM_Cl] = 3, [ELEM_Br] = 4, [ELEM_I]  = 5, [ELEM_B]  = 2,
-    [ELEM_Se] = 4, [ELEM_As] = 4,
-};
-
-static const int VALENCE_ELECTRONS[] = {
-    [ELEM_H]  = 1, [ELEM_C]  = 4, [ELEM_N]  = 5, [ELEM_O]  = 6,
-    [ELEM_F]  = 7, [ELEM_Si] = 4, [ELEM_P]  = 5, [ELEM_S]  = 6,
-    [ELEM_Cl] = 7, [ELEM_Br] = 7, [ELEM_I]  = 7, [ELEM_B]  = 3,
-    [ELEM_Se] = 6, [ELEM_As] = 5,
-};
-
-static inline int get_principal_quantum(element_t elem) {
-    if (elem <= 0 || elem >= 128) return 2;
-    int n = PRINCIPAL_QUANTUM[elem];
-    return n > 0 ? n : 2;
-}
-
-static inline int get_valence(element_t elem) {
-    if (elem <= 0 || elem >= 128) return 4;
-    int v = VALENCE_ELECTRONS[elem];
-    return v > 0 ? v : 4;
-}
-
-/* ============================================================================
- * E-State Computation
- * ============================================================================ */
-
-/**
- * Count hydrogens attached to atom (explicit + implicit)
- */
-static int count_hydrogens(const molecule_t* mol, int atom_idx) {
-    const atom_t* atom = &mol->atoms[atom_idx];
-    int h = atom->implicit_h_count;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element == ELEM_H) h++;
-    }
-    return h;
-}
-
-/**
- * Get heavy atom degree
- */
-static int get_heavy_degree(const molecule_t* mol, int atom_idx) {
-    const atom_t* atom = &mol->atoms[atom_idx];
-    int d = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element != ELEM_H) d++;
-    }
-    return d;
-}
-
-/**
- * Compute intrinsic state for an atom
- * I = (2/N)^2 * (delta_v + 1)
- */
-static double compute_intrinsic_state(const molecule_t* mol, int atom_idx) {
-    const atom_t* atom = &mol->atoms[atom_idx];
-    if (atom->element == ELEM_H) return 0.0;
-
-    int n = get_principal_quantum(atom->element);
-    int zv = get_valence(atom->element);
-    int h = count_hydrogens(mol, atom_idx);
-    int delta = get_heavy_degree(mol, atom_idx);
-
-    /* delta_v = (Zv - h) for sigma electrons */
-    double delta_v = (double)(zv - h);
-    if (delta <= 0) delta = 1;
-
-    /* I = (2/N)^2 * delta_v / delta + 1 */
-    double factor = (2.0 / n) * (2.0 / n);
-    return factor * delta_v / delta + 1.0;
-}
-
-/**
- * Compute topological distance between two atoms using BFS
- */
-static int compute_distance(const molecule_t* mol, int from, int to) {
-    if (from == to) return 0;
-
-    bool visited[MAX_ESTATE_ATOMS];
-    int dist[MAX_ESTATE_ATOMS];
-    int queue[MAX_ESTATE_ATOMS];
-    int head = 0, tail = 0;
-
-    memset(visited, 0, mol->num_atoms * sizeof(bool));
-    memset(dist, -1, mol->num_atoms * sizeof(int));
-
-    visited[from] = true;
-    dist[from] = 0;
-    queue[tail++] = from;
-
-    while (head < tail) {
-        int curr = queue[head++];
-        if (curr == to) return dist[curr];
-
-        const atom_t* atom = &mol->atoms[curr];
-        for (int i = 0; i < atom->num_neighbors; i++) {
-            int next = atom->neighbors[i];
-            if (!visited[next]) {
-                visited[next] = true;
-                dist[next] = dist[curr] + 1;
-                queue[tail++] = next;
-            }
-        }
-    }
-
-    return -1;  /* Not connected */
-}
-
-/**
- * Compute all E-State indices for a molecule
- */
-static void compute_all_estates(const molecule_t* mol, double* estates) {
-    int n = mol->num_atoms;
-
-    /* First pass: compute intrinsic states */
-    double* intrinsic = (double*)alloca(n * sizeof(double));
-    for (int i = 0; i < n; i++) {
-        intrinsic[i] = compute_intrinsic_state(mol, i);
-    }
-
-    /* Second pass: add perturbations */
-    for (int i = 0; i < n; i++) {
-        if (mol->atoms[i].element == ELEM_H) {
-            estates[i] = 0.0;
-            continue;
-        }
-
-        double delta_I = 0.0;
-        for (int j = 0; j < n; j++) {
-            if (i == j || mol->atoms[j].element == ELEM_H) continue;
-
-            int d = compute_distance(mol, i, j);
-            if (d > 0 && d < 100) {
-                /* ΔI = (I_i - I_j) / (d + 1)^2 */
-                delta_I += (intrinsic[i] - intrinsic[j]) / ((d + 1) * (d + 1));
-            }
-        }
-
-        estates[i] = intrinsic[i] + delta_I;
-    }
-}
-
-/* ============================================================================
- * Batch Computation
- * ============================================================================ */
+#include "chemistry.h"
+#include "distances.h"
 
 int descriptors_compute_estate_sums_all(const molecule_t* mol, descriptor_value_t* values) {
     if (!mol || !values) return -1;
@@ -193,11 +38,9 @@ int descriptors_compute_estate_sums_all(const molecule_t* mol, descriptor_value_
     }
 
     int n = mol->num_atoms;
-    if (n == 0 || n > MAX_ESTATE_ATOMS) return NUM_ESTATE_SUM_DESCRIPTORS;
-
-    /* Compute E-States */
-    double* estates = (double*)alloca(n * sizeof(double));
-    compute_all_estates(mol, estates);
+    const distance_stats_t* stats = distance_stats(mol);
+    if (!stats) return -1;
+    const double* estates = stats->estate;
 
     /* Collect statistics */
     double sum_C = 0.0, sum_N = 0.0, sum_O = 0.0, sum_S = 0.0;
@@ -210,7 +53,7 @@ int descriptors_compute_estate_sums_all(const molecule_t* mol, descriptor_value_
 
     for (int i = 0; i < n; i++) {
         element_t elem = mol->atoms[i].element;
-        if (elem == ELEM_H) continue;
+        if (!element_is_heavy(elem)) continue;
 
         double e = estates[i];
         n_heavy++;
@@ -233,28 +76,25 @@ int descriptors_compute_estate_sums_all(const molecule_t* mol, descriptor_value_
         }
     }
 
+    sum_hetero += sum_hal;
     /* Compute statistics */
-    double mean_e = n_heavy > 0 ? sum_all / n_heavy : 0.0;
-    double var_e = n_heavy > 1 ? (sum_sq - sum_all * sum_all / n_heavy) / (n_heavy - 1) : 0.0;
+    if (!n_heavy) return NUM_ESTATE_SUM_DESCRIPTORS;
+    double mean_e = sum_all / n_heavy;
+    double var_e = fmax(0.0, sum_sq / n_heavy - mean_e * mean_e);
     double range_e = max_e - min_e;
 
-    /* E-State of hydrogens on heteroatoms (H-bond related) */
-    double sum_h_on_het = 0.0;
+    double sum_h_on_het = stats->hydrogen_hetero_estate;
     int n_h_on_het = 0;
     for (int i = 0; i < n; i++) {
-        element_t elem = mol->atoms[i].element;
-        if (elem == ELEM_N || elem == ELEM_O || elem == ELEM_S) {
-            int h = count_hydrogens(mol, i);
-            /* H E-state approximation: fraction of parent */
-            sum_h_on_het += h * estates[i] * 0.3;
-            n_h_on_het += h;
-        }
+        const atom_t* a = &mol->atoms[i];
+        if (a->element != ELEM_C && element_is_heavy(a->element))
+            n_h_on_het += attached_h(mol, a);
     }
 
     /* Max positive and negative E-states */
     double max_pos = 0.0, max_neg = 0.0;
     for (int i = 0; i < n; i++) {
-        if (mol->atoms[i].element == ELEM_H) continue;
+        if (!element_is_heavy(mol->atoms[i].element)) continue;
         if (estates[i] > max_pos) max_pos = estates[i];
         if (estates[i] < max_neg) max_neg = estates[i];
     }
@@ -299,11 +139,11 @@ int descriptors_compute_estate_sums_all(const molecule_t* mol, descriptor_value_
     /* Standard deviation */
     values[idx++].d = var_e > 0 ? sqrt(var_e) : 0.0;  /* 27: E-State std dev */
 
-    /* Skewness (simplified) */
+    /* Population skewness */
     double skew = 0.0;
-    if (var_e > 0 && n_heavy > 2) {
+    if (var_e > 1e-14 && n_heavy > 2) {
         for (int i = 0; i < n; i++) {
-            if (mol->atoms[i].element != ELEM_H) {
+            if (element_is_heavy(mol->atoms[i].element)) {
                 double z = (estates[i] - mean_e) / sqrt(var_e);
                 skew += z * z * z;
             }
@@ -315,7 +155,7 @@ int descriptors_compute_estate_sums_all(const molecule_t* mol, descriptor_value_
     /* Absolute sum (ignoring sign) */
     double abs_sum = 0.0;
     for (int i = 0; i < n; i++) {
-        if (mol->atoms[i].element != ELEM_H) {
+        if (element_is_heavy(mol->atoms[i].element)) {
             abs_sum += fabs(estates[i]);
         }
     }
@@ -332,22 +172,11 @@ int descriptors_compute_estate_sums_all(const molecule_t* mol, descriptor_value_
  * Individual Descriptor Functions with Caching
  * ============================================================================ */
 
-static _Thread_local const molecule_t* es_cached_mol = NULL;
-static _Thread_local descriptor_value_t es_cached_values[NUM_ESTATE_SUM_DESCRIPTORS];
-
-static inline void ensure_es_computed(const molecule_t* mol) {
-    if (es_cached_mol != mol) {
-        descriptors_compute_estate_sums_all(mol, es_cached_values);
-        es_cached_mol = mol;
-    }
-}
+DEFINE_DESCRIPTOR_CACHE(descriptors_compute_estate_sums_all, NUM_ESTATE_SUM_DESCRIPTORS)
 
 #define DEFINE_ES_FUNC(name, idx) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_es_computed(mol); \
-    value->d = es_cached_values[idx].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, idx, value); \
 }
 
 DEFINE_ES_FUNC(es_sum_c, 0)

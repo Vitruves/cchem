@@ -7,11 +7,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 #include "cchem/canonicalizer/molecule.h"
+#include "environment.h"
 
 #define INITIAL_ATOM_CAPACITY 64
 #define INITIAL_BOND_CAPACITY 64
 #define INITIAL_RING_CAPACITY 16
+
+_Static_assert(MAX_NEIGHBORS <= 16, "Hydrogen neighbor mask is too small");
 
 molecule_t* molecule_create(void) {
     return molecule_create_with_capacity(INITIAL_ATOM_CAPACITY, INITIAL_BOND_CAPACITY);
@@ -131,8 +135,22 @@ static int molecule_ensure_bond_capacity(molecule_t* mol, int needed) {
     return 0;
 }
 
+static void invalidate_connectivity(molecule_t* mol) {
+    if (mol->canon_order) {
+        free(mol->canon_order);
+        mol->canon_order = NULL;
+    }
+    if (mol->fragment_ids) {
+        free(mol->fragment_ids);
+        mol->fragment_ids = NULL;
+    }
+    mol->num_fragments = 0;
+    mol->rings_computed = false;
+    mol->is_canonical = false;
+}
+
 int molecule_add_atom(molecule_t* mol, element_t element) {
-    if (!mol) return -1;
+    if (!mol || mol->num_atoms >= MAX_ATOMS) return -1;
 
     if (molecule_ensure_atom_capacity(mol, mol->num_atoms + 1) < 0) {
         snprintf(mol->error_msg, sizeof(mol->error_msg), "Failed to allocate memory for atom");
@@ -144,14 +162,20 @@ int molecule_add_atom(molecule_t* mol, element_t element) {
     mol->atoms[idx].index = idx;
     mol->atoms[idx].input_order = idx;
     mol->num_atoms++;
-
-    mol->is_canonical = false;
+    invalidate_connectivity(mol);
     return idx;
 }
 
 int molecule_add_atom_full(molecule_t* mol, const atom_t* atom) {
-    if (!mol || !atom) return -1;
+    if (!mol || !atom || mol->num_atoms >= MAX_ATOMS) return -1;
 
+    /* A caller may use an existing atom as the template. Save it before
+     * growing the array invalidates the pointer. */
+    atom_t saved;
+    if (mol->num_atoms == mol->atoms_capacity) {
+        saved = *atom;
+        atom = &saved;
+    }
     if (molecule_ensure_atom_capacity(mol, mol->num_atoms + 1) < 0) {
         snprintf(mol->error_msg, sizeof(mol->error_msg), "Failed to allocate memory for atom");
         return -1;
@@ -159,18 +183,25 @@ int molecule_add_atom_full(molecule_t* mol, const atom_t* atom) {
 
     int idx = mol->num_atoms;
     atom_copy(&mol->atoms[idx], atom);
+    atom_t* added = &mol->atoms[idx];
+    if (added->num_neighbors) {
+        /* Edges belong to the graph, never to the template. */
+        added->num_neighbors = added->num_stereo_neighbors = 0;
+        added->total_bond_order = added->ring_count = 0;
+        added->stereo_has_previous = false;
+    }
+    added->hydrogen_neighbors = 0;
     mol->atoms[idx].index = idx;
     if (mol->atoms[idx].input_order < 0) {
         mol->atoms[idx].input_order = idx;
     }
     mol->num_atoms++;
-
-    mol->is_canonical = false;
+    invalidate_connectivity(mol);
     return idx;
 }
 
 int molecule_add_bond(molecule_t* mol, int atom1, int atom2, bond_type_t type) {
-    if (!mol) return -1;
+    if (!mol || bond_base_type(type) == BOND_NONE) return -1;
     if (atom1 < 0 || atom1 >= mol->num_atoms) return -1;
     if (atom2 < 0 || atom2 >= mol->num_atoms) return -1;
     if (atom1 == atom2) return -1;  /* No self-bonds */
@@ -179,8 +210,16 @@ int molecule_add_bond(molecule_t* mol, int atom1, int atom2, bond_type_t type) {
     int existing = molecule_get_bond_index(mol, atom1, atom2);
     if (existing >= 0) {
         /* Update bond type if already exists */
-        mol->bonds[existing].type = type;
-        mol->bonds[existing].aromatic = (type == BOND_AROMATIC || type == BOND_RING_AROMATIC);
+        bond_t* bond = &mol->bonds[existing];
+        if (bond->type == type) return existing;
+        int previous = bond_get_int_order(bond);
+        bond->type = type;
+        bond->aromatic = (type == BOND_AROMATIC || type == BOND_RING_AROMATIC);
+        int delta = bond_get_int_order(bond) - previous;
+        mol->atoms[atom1].total_bond_order += delta;
+        mol->atoms[atom2].total_bond_order += delta;
+        mol->is_canonical = false;
+        mol->rings_computed = false;
         /* If bond is aromatic, mark both atoms as aromatic */
         if (type == BOND_AROMATIC || type == BOND_RING_AROMATIC) {
             mol->atoms[atom1].aromatic = true;
@@ -189,6 +228,9 @@ int molecule_add_bond(molecule_t* mol, int atom1, int atom2, bond_type_t type) {
         return existing;
     }
 
+    if (mol->num_bonds >= MAX_BONDS ||
+        mol->atoms[atom1].num_neighbors >= MAX_NEIGHBORS ||
+        mol->atoms[atom2].num_neighbors >= MAX_NEIGHBORS) return -1;
     if (molecule_ensure_bond_capacity(mol, mol->num_bonds + 1) < 0) {
         snprintf(mol->error_msg, sizeof(mol->error_msg), "Failed to allocate memory for bond");
         return -1;
@@ -207,6 +249,10 @@ int molecule_add_bond(molecule_t* mol, int atom1, int atom2, bond_type_t type) {
     }
 
     /* Update atom connectivity */
+    if (mol->atoms[atom2].element == ELEM_H)
+        mol->atoms[atom1].hydrogen_neighbors |= 1u << mol->atoms[atom1].num_neighbors;
+    if (mol->atoms[atom1].element == ELEM_H)
+        mol->atoms[atom2].hydrogen_neighbors |= 1u << mol->atoms[atom2].num_neighbors;
     atom_add_neighbor(&mol->atoms[atom1], atom2, idx);
     atom_add_neighbor(&mol->atoms[atom2], atom1, idx);
 
@@ -215,8 +261,7 @@ int molecule_add_bond(molecule_t* mol, int atom1, int atom2, bond_type_t type) {
     mol->atoms[atom1].total_bond_order += order;
     mol->atoms[atom2].total_bond_order += order;
 
-    mol->is_canonical = false;
-    mol->rings_computed = false;
+    invalidate_connectivity(mol);
     return idx;
 }
 
@@ -271,96 +316,151 @@ int molecule_get_bond_index(const molecule_t* mol, int atom1, int atom2) {
 void molecule_calc_implicit_h(molecule_t* mol) {
     if (!mol) return;
 
+    mol->total_charge = 0;
     for (int i = 0; i < mol->num_atoms; i++) {
-        mol->atoms[i].implicit_h_count = atom_calc_implicit_h(&mol->atoms[i], mol);
+        atom_t* a = &mol->atoms[i];
+        /* The public atom array is mutable. Refresh explicit neighbors
+         * too, in case a caller changed an element or a bond order. */
+        a->hydrogen_neighbors = 0;
+        a->total_bond_order = 0;
+        for (int j = 0; j < a->num_neighbors; j++) {
+            int neighbor = a->neighbors[j], bond = a->neighbor_bonds[j];
+            if (neighbor >= 0 && neighbor < mol->num_atoms && mol->atoms[neighbor].element == ELEM_H)
+                a->hydrogen_neighbors |= 1u << j;
+            if (bond >= 0 && bond < mol->num_bonds)
+                a->total_bond_order += bond_get_int_order(&mol->bonds[bond]);
+        }
+        a->implicit_h_count = atom_calc_implicit_h(a, mol);
+        mol->total_charge += a->charge;
     }
+    mol->molecular_weight = molecule_calc_weight(mol);
+}
+
+int molecule_scaffold_degrees(const molecule_t* mol, int* degree, int* queue) {
+    int tail = 0, core = 0;
+    for (int i = 0; i < mol->num_atoms; i++) {
+        const atom_t* atom = &mol->atoms[i];
+        degree[i] = 0;
+        if (atom->element == ELEM_H) continue;
+        degree[i] = atom_get_heavy_degree(atom);
+        core++;
+        if (degree[i] < 2) queue[tail++] = i;
+    }
+    for (int head = 0; head < tail; head++) {
+        int i = queue[head];
+        degree[i] = 0;
+        const atom_t* atom = &mol->atoms[i];
+        for (int k = 0; k < atom->num_neighbors; k++) {
+            int j = atom->neighbors[k];
+            if (degree[j] > 1 && --degree[j] == 1) queue[tail++] = j;
+        }
+    }
+    /* Retain exocyclic =X groups. Dropping a carbonyl can leave an
+     * aromatic system such as caffeine without a valid Kekule form. */
+    for (int i = 0; i < mol->num_bonds; i++) {
+        const bond_t* b = &mol->bonds[i];
+        if (b->type != BOND_DOUBLE) continue;
+        int a = b->atom1, z = b->atom2;
+        if (degree[a] >= 2 && !degree[z]) degree[z] = 1;
+        if (degree[z] >= 2 && !degree[a]) degree[a] = 1;
+    }
+    return core - tail;
 }
 
 /* Thread-local scratch for fragment finding BFS */
 #define FRAG_FINDER_MAX_ATOMS 1024
 static __thread int tl_frag_queue[FRAG_FINDER_MAX_ATOMS];
 
-cchem_status_t molecule_find_fragments(molecule_t* mol) {
-    if (!mol) return CCHEM_ERROR_INVALID_INPUT;
+/* One traversal for persistent labels and for queries on an edited
+ * graph that has not gone through ring perception again yet. */
+static int label_fragments(const molecule_t* mol, int* labels) {
+    int* queue = mol->num_atoms <= FRAG_FINDER_MAX_ATOMS ? tl_frag_queue :
+                 malloc(mol->num_atoms * sizeof(*queue));
+    if (!queue) return -1;
 
-    /* Allocate fragment IDs (only if not already allocated or too small) */
-    if (!mol->fragment_ids || mol->num_atoms > mol->atoms_capacity) {
-        if (mol->fragment_ids) free(mol->fragment_ids);
-        mol->fragment_ids = (int*)calloc(mol->num_atoms, sizeof(int));
-        if (!mol->fragment_ids) return CCHEM_ERROR_MEMORY;
-    }
-
-    /* Initialize all to -1 (unvisited) */
-    for (int i = 0; i < mol->num_atoms; i++) {
-        mol->fragment_ids[i] = -1;
-    }
-
-    mol->num_fragments = 0;
-
-    /* Use thread-local queue for small molecules (common case) */
-    bool use_tl = (mol->num_atoms <= FRAG_FINDER_MAX_ATOMS);
-    int* queue;
-
-    if (use_tl) {
-        queue = tl_frag_queue;
-    } else {
-        queue = (int*)calloc(mol->num_atoms, sizeof(int));
-        if (!queue) {
-            free(mol->fragment_ids);
-            mol->fragment_ids = NULL;
-            return CCHEM_ERROR_MEMORY;
-        }
-    }
-
+    for (int i = 0; i < mol->num_atoms; i++) labels[i] = -1;
+    int count = 0;
     for (int start = 0; start < mol->num_atoms; start++) {
-        if (mol->fragment_ids[start] >= 0) continue;  /* Already visited */
-
-        /* BFS from this atom */
+        if (labels[start] >= 0) continue;
         int front = 0, back = 0;
         queue[back++] = start;
-        mol->fragment_ids[start] = mol->num_fragments;
-
+        labels[start] = count;
         while (front < back) {
-            int curr = queue[front++];
-            atom_t* atom = &mol->atoms[curr];
-
-            for (int i = 0; i < atom->num_neighbors; i++) {
-                int neighbor = atom->neighbors[i];
-                if (mol->fragment_ids[neighbor] < 0) {
-                    mol->fragment_ids[neighbor] = mol->num_fragments;
+            const atom_t* atom = &mol->atoms[queue[front++]];
+            for (int j = 0; j < atom->num_neighbors; j++) {
+                int neighbor = atom->neighbors[j];
+                if (labels[neighbor] < 0) {
+                    labels[neighbor] = count;
                     queue[back++] = neighbor;
                 }
             }
         }
-
-        mol->num_fragments++;
+        count++;
     }
 
-    if (!use_tl) {
-        free(queue);
+    if (queue != tl_frag_queue) free(queue);
+    return count;
+}
+
+cchem_status_t molecule_find_fragments(molecule_t* mol) {
+    if (!mol) return CCHEM_ERROR_INVALID_INPUT;
+    if (!mol->fragment_ids) {
+        mol->fragment_ids = malloc(mol->atoms_capacity * sizeof(*mol->fragment_ids));
+        if (!mol->fragment_ids) return CCHEM_ERROR_MEMORY;
     }
+    int count = label_fragments(mol, mol->fragment_ids);
+    if (count < 0) {
+        free(mol->fragment_ids);
+        mol->fragment_ids = NULL;
+        mol->num_fragments = 0;
+        return CCHEM_ERROR_MEMORY;
+    }
+    mol->num_fragments = count;
     return CCHEM_OK;
 }
 
-double molecule_calc_weight(const molecule_t* mol) {
-    if (!mol) return 0.0;
+int molecule_num_fragments(const molecule_t* mol) {
+    if (!mol || !mol->num_atoms) return 0;
+    if (mol->fragment_ids) return mol->num_fragments;
+    int* labels = malloc(mol->num_atoms * sizeof(*labels));
+    if (!labels) return -1;
+    int count = label_fragments(mol, labels);
+    free(labels);
+    return count;
+}
 
-    double weight = 0.0;
+static double molecular_mass(const molecule_t* mol, bool exact, bool heavy_only) {
+    if (!mol) return 0;
+    /* Atomic weights and nuclide masses have at most nine decimal
+     * places. Sum at that resolution so the atom order and the H
+     * spelling cannot change the result, even at MAX_ATOMS. */
+    int64_t nanodaltons = 0;
+    int64_t hydrogen_count = 0, charge = 0;
     for (int i = 0; i < mol->num_atoms; i++) {
         const atom_t* atom = &mol->atoms[i];
-
-        /* Get atomic mass */
-        double mass = element_atomic_mass(atom->element);
-        if (atom->isotope > 0) {
-            mass = (double)atom->isotope;
-        }
-        weight += mass;
-
-        /* Add implicit hydrogens */
-        weight += atom->implicit_h_count * 1.008;
+        if (heavy_only && !element_is_heavy(atom->element)) continue;
+        nanodaltons += llround(atom_mass(atom, exact) * 1e9);
+        hydrogen_count += atom->implicit_h_count;
+        charge += atom->charge;
     }
+    if (!heavy_only && hydrogen_count) {
+        double h = atom_mass(&(atom_t){.element = ELEM_H}, exact);
+        nanodaltons += hydrogen_count * llround(h * 1e9);
+    }
+    /* Apply the electron mass once, at its full precision. */
+    return nanodaltons / 1e9 - (exact ? charge * 0.000548579909 : 0);
+}
 
-    return weight;
+double molecule_calc_weight(const molecule_t* mol) {
+    return molecular_mass(mol, false, false);
+}
+
+double molecule_calc_heavy_weight(const molecule_t* mol) {
+    return molecular_mass(mol, false, true);
+}
+
+double molecule_exact_mass(const molecule_t* mol) {
+    return molecular_mass(mol, true, false);
 }
 
 int molecule_calc_charge(const molecule_t* mol) {
@@ -373,6 +473,34 @@ int molecule_calc_charge(const molecule_t* mol) {
     return charge;
 }
 
+/* Enforce upper bounds for common second-period organic atoms. Lower
+ * valences are possible for radicals and bracketed atoms. Do not infer
+ * transition metal coordination or reject expanded octets on S and P.
+ * Single bonds to metals may represent coordinate (dative) donations
+ * in SMILES without explicit dative arrows (e.g. cobalamins, ammines). */
+static bool valence_allowed(const molecule_t* mol, const atom_t* a) {
+    int limit;
+    switch (a->element) {
+        case ELEM_H: limit = 1; break;
+        case ELEM_B: case ELEM_C: case ELEM_N: case ELEM_O: case ELEM_F:
+            limit = element_default_valence(a->element, a->charge);
+            break;
+        default: return true;
+    }
+    int occupied = atom_bond_valence(a, mol);
+    if (occupied < 0) return false;
+    if (occupied + a->implicit_h_count <= limit) return true;
+
+    int metal_single = 0;
+    for (int j = 0; j < a->num_neighbors; j++) {
+        if (bond_get_int_order(&mol->bonds[a->neighbor_bonds[j]]) == 1 &&
+            element_is_metal(mol->atoms[a->neighbors[j]].element)) {
+            metal_single++;
+        }
+    }
+    return occupied - metal_single + a->implicit_h_count <= limit;
+}
+
 cchem_status_t molecule_validate(const molecule_t* mol) {
     if (!mol) return CCHEM_ERROR_INVALID_INPUT;
 
@@ -381,6 +509,8 @@ cchem_status_t molecule_validate(const molecule_t* mol) {
         if (mol->atoms[i].index != i) {
             return CCHEM_ERROR_INVALID_INPUT;
         }
+
+        if (!valence_allowed(mol, &mol->atoms[i])) return CCHEM_ERROR_INVALID_SMILES;
 
         /* Check neighbor validity */
         for (int j = 0; j < mol->atoms[i].num_neighbors; j++) {
@@ -394,6 +524,7 @@ cchem_status_t molecule_validate(const molecule_t* mol) {
     /* Check bond validity */
     for (int i = 0; i < mol->num_bonds; i++) {
         const bond_t* bond = &mol->bonds[i];
+        if (bond_base_type(bond->type) == BOND_NONE) return CCHEM_ERROR_INVALID_INPUT;
         if (bond->atom1 < 0 || bond->atom1 >= mol->num_atoms) {
             return CCHEM_ERROR_INVALID_INPUT;
         }
@@ -406,47 +537,7 @@ cchem_status_t molecule_validate(const molecule_t* mol) {
 }
 
 bool molecule_is_connected(const molecule_t* mol) {
-    if (!mol) return false;
-    if (mol->num_atoms <= 1) return true;
-
-    /* Quick check using fragment info if available */
-    if (mol->fragment_ids && mol->num_fragments > 0) {
-        return mol->num_fragments == 1;
-    }
-
-    /* BFS connectivity check */
-    bool* visited = (bool*)calloc(mol->num_atoms, sizeof(bool));
-    if (!visited) return false;
-
-    int* queue = (int*)calloc(mol->num_atoms, sizeof(int));
-    if (!queue) {
-        free(visited);
-        return false;
-    }
-
-    int front = 0, back = 0;
-    queue[back++] = 0;
-    visited[0] = true;
-    int visited_count = 1;
-
-    while (front < back) {
-        int curr = queue[front++];
-        const atom_t* atom = &mol->atoms[curr];
-
-        for (int i = 0; i < atom->num_neighbors; i++) {
-            int neighbor = atom->neighbors[i];
-            if (!visited[neighbor]) {
-                visited[neighbor] = true;
-                queue[back++] = neighbor;
-                visited_count++;
-            }
-        }
-    }
-
-    free(visited);
-    free(queue);
-
-    return visited_count == mol->num_atoms;
+    return mol && (!mol->num_atoms || molecule_num_fragments(mol) == 1);
 }
 
 int molecule_num_heavy_atoms(const molecule_t* mol) {
@@ -454,7 +545,7 @@ int molecule_num_heavy_atoms(const molecule_t* mol) {
 
     int count = 0;
     for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) {
+        if (element_is_heavy(mol->atoms[i].element)) {
             count++;
         }
     }
@@ -483,10 +574,12 @@ molecule_t* molecule_clone(const molecule_t* mol) {
     if (mol->rings_computed && mol->num_rings > 0) {
         if (mol->num_rings > clone->rings_capacity) {
             ring_t* new_rings = (ring_t*)realloc(clone->rings, mol->num_rings * sizeof(ring_t));
-            if (new_rings) {
-                clone->rings = new_rings;
-                clone->rings_capacity = mol->num_rings;
+            if (!new_rings) {
+                molecule_free(clone);
+                return NULL;
             }
+            clone->rings = new_rings;
+            clone->rings_capacity = mol->num_rings;
         }
         memcpy(clone->rings, mol->rings, mol->num_rings * sizeof(ring_t));
         clone->num_rings = mol->num_rings;
@@ -525,233 +618,4 @@ molecule_t* molecule_clone(const molecule_t* mol) {
 const char* molecule_get_error(const molecule_t* mol) {
     if (!mol) return "NULL molecule";
     return mol->error_msg;
-}
-
-/*
- * Check if an element can be aromatic
- */
-static bool element_can_be_aromatic(element_t elem) {
-    switch (elem) {
-        case ELEM_C:
-        case ELEM_N:
-        case ELEM_O:
-        case ELEM_S:
-        case ELEM_P:
-            return true;
-        default:
-            return false;
-    }
-}
-
-/*
- * Count pi electrons contributed by an atom to an aromatic ring.
- * Uses simple Hückel-like counting:
- * - C with double bond: 1 electron
- * - C with single bonds only (carbocation-like): 0 electrons
- * - N with lone pair: 2 electrons
- * - N in pyridine-like (with double bond): 1 electron
- * - O/S with lone pair: 2 electrons
- */
-static int count_pi_electrons(molecule_t* mol, int atom_idx, const ring_t* ring) {
-    atom_t* atom = &mol->atoms[atom_idx];
-
-    /* Check if this atom has a double or aromatic bond to another ring atom,
-     * or if the atom is already marked aromatic (from fused ring system) */
-    bool has_pi_character = atom->aromatic;  /* Already aromatic from another ring */
-
-    if (!has_pi_character) {
-        for (int i = 0; i < atom->num_neighbors; i++) {
-            int neighbor = atom->neighbors[i];
-            int bond_idx = atom->neighbor_bonds[i];
-
-            /* Check if neighbor is in this ring */
-            bool neighbor_in_ring = false;
-            for (int j = 0; j < ring->size; j++) {
-                if (ring->atoms[j] == neighbor) {
-                    neighbor_in_ring = true;
-                    break;
-                }
-            }
-
-            if (neighbor_in_ring) {
-                bond_type_t btype = mol->bonds[bond_idx].type;
-                if (btype == BOND_DOUBLE || btype == BOND_AROMATIC) {
-                    has_pi_character = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    switch (atom->element) {
-        case ELEM_C:
-            /* Carbon contributes 1 electron if it has pi character */
-            return has_pi_character ? 1 : 0;
-
-        case ELEM_N:
-            /* Nitrogen: pyridine-like (in conjugation) contributes 1,
-               pyrrole-like (with lone pair) contributes 2 */
-            if (has_pi_character) {
-                return 1;  /* Pyridine-like */
-            } else {
-                return 2;  /* Pyrrole-like (lone pair) */
-            }
-
-        case ELEM_O:
-        case ELEM_S:
-            /* O/S contribute their lone pair (2 electrons) */
-            return 2;
-
-        default:
-            return 0;
-    }
-}
-
-/*
- * Check if a ring is aromatic using Hückel's rule (4n+2 pi electrons)
- */
-static bool ring_is_aromatic(molecule_t* mol, const ring_t* ring) {
-    /* Check all atoms can be aromatic */
-    for (int i = 0; i < ring->size; i++) {
-        if (!element_can_be_aromatic(mol->atoms[ring->atoms[i]].element)) {
-            return false;
-        }
-    }
-
-    /*
-     * For aromaticity, EVERY atom in the ring must have pi character:
-     * - Already marked aromatic, OR
-     * - Has a double/aromatic bond to another ring atom, OR
-     * - Is a heteroatom (N, O, S) that can donate a lone pair
-     *
-     * A ring with ANY saturated carbon (sp3) cannot be aromatic.
-     */
-    for (int i = 0; i < ring->size; i++) {
-        int atom_idx = ring->atoms[i];
-        atom_t* atom = &mol->atoms[atom_idx];
-
-        /* Heteroatoms can always contribute (lone pair) */
-        if (atom->element == ELEM_N || atom->element == ELEM_O || atom->element == ELEM_S) {
-            continue;
-        }
-
-        /* Already aromatic is fine */
-        if (atom->aromatic) {
-            continue;
-        }
-
-        /* For carbon: must have double/aromatic bond to another ring atom */
-        bool has_pi_bond = false;
-        for (int j = 0; j < atom->num_neighbors; j++) {
-            int neighbor = atom->neighbors[j];
-            int bond_idx = atom->neighbor_bonds[j];
-
-            /* Check if neighbor is in this ring */
-            bool neighbor_in_ring = false;
-            for (int k = 0; k < ring->size; k++) {
-                if (ring->atoms[k] == neighbor) {
-                    neighbor_in_ring = true;
-                    break;
-                }
-            }
-
-            if (neighbor_in_ring) {
-                bond_type_t btype = mol->bonds[bond_idx].type;
-                if (btype == BOND_DOUBLE || btype == BOND_AROMATIC) {
-                    has_pi_bond = true;
-                    break;
-                }
-            }
-        }
-
-        if (!has_pi_bond) {
-            return false;  /* This carbon is sp3, ring cannot be aromatic */
-        }
-    }
-
-    /* Count pi electrons */
-    int pi_electrons = 0;
-    for (int i = 0; i < ring->size; i++) {
-        pi_electrons += count_pi_electrons(mol, ring->atoms[i], ring);
-    }
-
-    /* Check Hückel's rule: 4n+2 for n=0,1,2,3... gives 2,6,10,14... */
-    /* Common aromatic rings: benzene (6), naphthalene (10), pyridine (6), furan (6), etc. */
-    if (pi_electrons >= 2 && (pi_electrons - 2) % 4 == 0) {
-        return true;
-    }
-
-    return false;
-}
-
-cchem_status_t molecule_perceive_aromaticity(molecule_t* mol) {
-    if (!mol) return CCHEM_ERROR_INVALID_INPUT;
-
-    /* Need rings to perceive aromaticity */
-    if (!mol->rings_computed) {
-        cchem_status_t status = molecule_find_rings(mol);
-        if (status != CCHEM_OK) return status;
-    }
-
-    /* For fused ring systems, we need to iterate.
-     * When one ring becomes aromatic, atoms shared with other rings
-     * gain aromatic character, which may make those rings aromatic too.
-     */
-    bool changed = true;
-    int max_iterations = mol->num_rings + 1;  /* Prevent infinite loop */
-
-    while (changed && max_iterations-- > 0) {
-        changed = false;
-
-        for (int r = 0; r < mol->num_rings; r++) {
-            ring_t* ring = &mol->rings[r];
-
-            /* For already aromatic rings (from aromatic SMILES input),
-             * we still need to compute pi_electrons for each atom */
-            if (ring->aromatic) {
-                for (int i = 0; i < ring->size; i++) {
-                    int atom_idx = ring->atoms[i];
-                    if (mol->atoms[atom_idx].pi_electrons == 0) {
-                        mol->atoms[atom_idx].pi_electrons = count_pi_electrons(mol, atom_idx, ring);
-                    }
-                }
-                continue;
-            }
-
-            if (ring_is_aromatic(mol, ring)) {
-                ring->aromatic = true;
-                changed = true;
-
-                /* First pass: compute pi electrons BEFORE marking atoms as aromatic
-                 * This is critical because count_pi_electrons uses atom->aromatic to determine
-                 * has_pi_character, which affects whether N is pyridine-type (1) or pyrrole-type (2)
-                 */
-                for (int i = 0; i < ring->size; i++) {
-                    int atom_idx = ring->atoms[i];
-                    if (mol->atoms[atom_idx].pi_electrons == 0) {
-                        mol->atoms[atom_idx].pi_electrons = count_pi_electrons(mol, atom_idx, ring);
-                    }
-                }
-
-                /* Second pass: mark all atoms in ring as aromatic */
-                for (int i = 0; i < ring->size; i++) {
-                    int atom_idx = ring->atoms[i];
-                    mol->atoms[atom_idx].aromatic = true;
-                }
-
-                /* Mark all bonds in ring as aromatic */
-                for (int i = 0; i < ring->size; i++) {
-                    int atom1 = ring->atoms[i];
-                    int atom2 = ring->atoms[(i + 1) % ring->size];
-                    int bond_idx = molecule_get_bond_index(mol, atom1, atom2);
-                    if (bond_idx >= 0) {
-                        mol->bonds[bond_idx].type = BOND_AROMATIC;
-                        mol->bonds[bond_idx].in_ring = true;
-                    }
-                }
-            }
-        }
-    }
-
-    return CCHEM_OK;
 }

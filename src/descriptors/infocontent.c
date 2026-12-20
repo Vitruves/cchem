@@ -16,13 +16,15 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
-#include "cchem/utils/descriptors.h"
+#include "cache.h"
+#include "chemistry.h"
+#include "distances.h"
 #include "cchem/canonicalizer/molecule.h"
 #include "cchem/canonicalizer/atom.h"
 #include "cchem/canonicalizer/bond.h"
 
 #define NUM_IC_DESCRIPTORS 24
-#define MAX_IC_ATOMS 512
+#include "cchem/canonicalizer/invariant.h"
 
 /* ============================================================================
  * Shannon Entropy Calculation
@@ -46,106 +48,31 @@ static double shannon_entropy(const int* counts, int n_classes, int total) {
  * Atom Equivalence Classes (based on Morgan algorithm iteration)
  * ============================================================================ */
 
-/**
- * Compute atom equivalence classes using extended connectivity
- * Returns number of unique classes
- */
-static int compute_atom_classes(const molecule_t* mol, int* classes, int order) {
-    int n = mol->num_atoms;
-    if (n == 0 || n > MAX_IC_ATOMS) return 0;
-
-    /* Initial class: element type */
-    for (int i = 0; i < n; i++) {
-        classes[i] = mol->atoms[i].element;
-    }
-
-    /* Iteratively refine classes based on neighbor sums */
-    int* new_classes = (int*)alloca(n * sizeof(int));
-
-    for (int iter = 0; iter < order; iter++) {
-        for (int i = 0; i < n; i++) {
-            const atom_t* atom = &mol->atoms[i];
-            int sum = classes[i] * 1000;  /* Self contribution */
-            for (int j = 0; j < atom->num_neighbors; j++) {
-                sum += classes[atom->neighbors[j]];
-            }
-            new_classes[i] = sum;
-        }
-        memcpy(classes, new_classes, n * sizeof(int));
-    }
-
-    /* Count unique classes */
-    int* sorted = (int*)alloca(n * sizeof(int));
-    memcpy(sorted, classes, n * sizeof(int));
-
-    /* Simple bubble sort for small n */
-    for (int i = 0; i < n - 1; i++) {
-        for (int j = i + 1; j < n; j++) {
-            if (sorted[j] < sorted[i]) {
-                int tmp = sorted[i];
-                sorted[i] = sorted[j];
-                sorted[j] = tmp;
-            }
-        }
-    }
-
-    int unique = 1;
-    for (int i = 1; i < n; i++) {
-        if (sorted[i] != sorted[i-1]) unique++;
-    }
-
-    return unique;
+static int compare_ids(const void* left, const void* right) {
+    uint64_t a = *(const uint64_t*)left, b = *(const uint64_t*)right;
+    return (a > b) - (a < b);
 }
 
-/**
- * Count atoms per equivalence class
- */
-static int count_class_distribution(const int* classes, int n, int* counts, int max_classes) {
-    /* Map classes to sequential indices */
-    int* class_map = (int*)alloca(n * sizeof(int));
-    int* unique_classes = (int*)alloca(n * sizeof(int));
-    int n_unique = 0;
-
-    for (int i = 0; i < n; i++) {
-        int found = -1;
-        for (int j = 0; j < n_unique; j++) {
-            if (unique_classes[j] == classes[i]) {
-                found = j;
-                break;
-            }
+static double environment_entropy(uint64_t* ids, int n) {
+    if (n <= 48) {
+        for (int i = 1; i < n; i++) {
+            uint64_t x = ids[i];
+            int j = i - 1;
+            while (j >= 0 && ids[j] > x) { ids[j + 1] = ids[j]; j--; }
+            ids[j + 1] = x;
         }
-        if (found < 0) {
-            if (n_unique < max_classes) {
-                unique_classes[n_unique] = classes[i];
-                found = n_unique++;
-            }
-        }
-        class_map[i] = found;
+    } else {
+        qsort(ids, (size_t)n, sizeof(*ids), compare_ids);
     }
-
-    memset(counts, 0, max_classes * sizeof(int));
-    for (int i = 0; i < n; i++) {
-        if (class_map[i] >= 0 && class_map[i] < max_classes) {
-            counts[class_map[i]]++;
-        }
+    double entropy = 0;
+    for (int i = 0; i < n; ) {
+        int j = i + 1;
+        while (j < n && ids[i] == ids[j]) j++;
+        double p = (double)(j - i) / n;
+        entropy -= p * log2(p);
+        i = j;
     }
-
-    return n_unique;
-}
-
-/* ============================================================================
- * Helper Functions from Existing Code
- * ============================================================================ */
-
-static int get_heavy_degree(const molecule_t* mol, int atom_idx) {
-    const atom_t* atom = &mol->atoms[atom_idx];
-    int degree = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element != ELEM_H) {
-            degree++;
-        }
-    }
-    return degree;
+    return entropy;
 }
 
 static int count_heavy_atoms(const molecule_t* mol) {
@@ -160,6 +87,82 @@ static int count_heavy_atoms(const molecule_t* mol) {
  * Batch Computation
  * ============================================================================ */
 
+/* Bertz CT (JACS 103, 3599–3601). Use aromatic bond orders, and
+ * equivalence classes of weighted distances, as in RDKit GraphDescriptors.
+ * A connection is either two bonds about a center or two parts of one
+ * multiple bond. Class zero is reserved for the latter. */
+typedef struct {
+    int left, center, right;
+    double weight;
+} connection_t;
+
+static int compare_connections(const void* a, const void* b) {
+    const connection_t* x = a;
+    const connection_t* y = b;
+    if (x->left != y->left) return x->left - y->left;
+    if (x->center != y->center) return x->center - y->center;
+    return x->right - y->right;
+}
+
+static connection_t connection(int x, int center, int y, double weight) {
+    return (connection_t){x < y ? x : y, center, x < y ? y : x, weight};
+}
+
+static bool bertz_connections(const molecule_t* mol, double* result) {
+    int n = mol->num_atoms;
+    int capacity = mol->num_bonds;
+    for (int i = 0; i < n; i++) {
+        int d = mol->atoms[i].num_neighbors;
+        capacity += d * (d - 1) / 2;
+    }
+    *result = 0;
+    if (!capacity) return true;
+    int stack_group[128];
+    connection_t stack_data[512];
+    int* group = (n <= 128) ? stack_group : malloc((size_t)n * sizeof(*group));
+    connection_t* data = (capacity <= 512) ? stack_data : malloc((size_t)capacity * sizeof(*data));
+    if (!group || !data || !weighted_distance_classes(mol, group)) {
+        if (group && group != stack_group) free(group);
+        if (data && data != stack_data) free(data);
+        return false;
+    }
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        const atom_t* atom = &mol->atoms[i];
+        if (atom->element == ELEM_H) continue;
+        for (int j = 0; j < atom->num_neighbors; j++) {
+            int u = atom->neighbors[j];
+            if (mol->atoms[u].element == ELEM_H) continue;
+            const bond_t* a = &mol->bonds[atom->neighbor_bonds[j]];
+            double p = a->aromatic ? 1.5 : bond_get_order(a);
+            if (p > 1 && u > i)
+                data[count++] = connection(group[u], 0, group[i], p * (p - 1) / 2);
+            for (int k = 0; k < j; k++) {
+                int w = atom->neighbors[k];
+                if (mol->atoms[w].element == ELEM_H) continue;
+                const bond_t* b = &mol->bonds[atom->neighbor_bonds[k]];
+                double q = b->aromatic ? 1.5 : bond_get_order(b);
+                data[count++] = connection(group[u], group[i], group[w], p * q);
+            }
+        }
+    }
+    if (group != stack_group) free(group);
+    qsort(data, count, sizeof(*data), compare_connections);
+    double total = 0, entropy = 0;
+    for (int i = 0; i < count; ) {
+        int j = i + 1;
+        double weight = data[i].weight;
+        while (j < count && !compare_connections(data + i, data + j))
+            weight += data[j++].weight;
+        total += weight;
+        if (weight) entropy -= weight * log2(weight);
+        i = j;
+    }
+    if (total) *result = 2 * total * log2(total) + entropy;
+    if (data != stack_data) free(data);
+    return true;
+}
+
 int descriptors_compute_ic_all(const molecule_t* mol, descriptor_value_t* values) {
     if (!mol || !values) return -1;
 
@@ -170,34 +173,33 @@ int descriptors_compute_ic_all(const molecule_t* mol, descriptor_value_t* values
     int n = mol->num_atoms;
     int n_heavy = count_heavy_atoms(mol);
 
-    if (n == 0 || n > MAX_IC_ATOMS) return NUM_IC_DESCRIPTORS;
-
-    int* classes = (int*)alloca(n * sizeof(int));
-    int counts[128];
-
-    /* ===== IC0: Information content order 0 (element types) ===== */
-    int elem_counts[128] = {0};
+    if (!n_heavy) return NUM_IC_DESCRIPTORS;
+    int elem_counts[ELEM_Og + 1] = {0};
     for (int i = 0; i < n; i++) {
-        int e = mol->atoms[i].element;
-        if (e > 0 && e < 128) elem_counts[e]++;
+        element_t e = mol->atoms[i].element;
+        if (e != ELEM_H && e >= 0 && e <= ELEM_Og) elem_counts[e]++;
     }
-    double IC0 = shannon_entropy(elem_counts, 128, n);
-
-    /* ===== IC1-IC5: Information content orders 1-5 ===== */
     double IC[6];
-    IC[0] = IC0;
-    for (int order = 1; order <= 5; order++) {
-        (void)compute_atom_classes(mol, classes, order);
-        int n_unique = count_class_distribution(classes, n, counts, 128);
-        IC[order] = shannon_entropy(counts, n_unique, n);
-    }
+    IC[0] = shannon_entropy(elem_counts, ELEM_Og + 1, n_heavy);
 
-    /* ===== SIC: Structural Information Content ===== */
-    /* SIC = IC / log2(n) - normalized by maximum possible entropy */
-    double log2n = (n > 1) ? log2((double)n) : 1.0;
-    double SIC0 = IC[0] / log2n;
-    double SIC1 = IC[1] / log2n;
-    double SIC2 = IC[2] / log2n;
+    /* A neighbor sum cannot distinguish e.g. C + O from two N atoms.
+     * Use the same sorted multiset refinement as circular fingerprints. */
+    size_t count = (size_t)n_heavy * 6;
+    uint64_t stack_ids[128 * 6];
+    uint64_t* ids = (n_heavy <= 128) ? stack_ids : malloc(count * sizeof(*ids));
+    if (!ids) return -1;
+    if (molecule_circular_fingerprint(mol, 5, ids, count) != (int)count) {
+        if (ids != stack_ids) free(ids);
+        return -1;
+    }
+    for (int order = 1; order <= 5; order++)
+        IC[order] = environment_entropy(ids + order * n_heavy, n_heavy);
+    if (ids != stack_ids) free(ids);
+
+    double log2n = log2((double)n_heavy);
+    double SIC0 = log2n > 0 ? IC[0] / log2n : 0;
+    double SIC1 = log2n > 0 ? IC[1] / log2n : 0;
+    double SIC2 = log2n > 0 ? IC[2] / log2n : 0;
 
     /* ===== CIC: Complementary Information Content ===== */
     /* CIC = log2(n) - IC */
@@ -207,15 +209,18 @@ int descriptors_compute_ic_all(const molecule_t* mol, descriptor_value_t* values
 
     /* ===== TIC: Total Information Content ===== */
     /* TIC = n * IC */
-    double TIC0 = n * IC[0];
-    double TIC1 = n * IC[1];
-    double TIC2 = n * IC[2];
+    double TIC0 = n_heavy * IC[0];
+    double TIC1 = n_heavy * IC[1];
+    double TIC2 = n_heavy * IC[2];
 
     /* ===== BIC: Bonding Information Content ===== */
     /* Based on bond type distribution */
-    int bond_counts[8] = {0};  /* single, double, triple, aromatic, etc. */
+    int edges = 0, bond_counts[4] = {0};  /* single, double, triple, aromatic, etc. */
     for (int b = 0; b < mol->num_bonds; b++) {
         const bond_t* bond = &mol->bonds[b];
+        if (mol->atoms[bond->atom1].element == ELEM_H ||
+            mol->atoms[bond->atom2].element == ELEM_H) continue;
+        edges++;
         int idx = 0;
         if (bond->aromatic) idx = 3;
         else if (bond->type == BOND_TRIPLE) idx = 2;
@@ -223,55 +228,35 @@ int descriptors_compute_ic_all(const molecule_t* mol, descriptor_value_t* values
         else idx = 0;
         bond_counts[idx]++;
     }
-    double BIC = shannon_entropy(bond_counts, 4, mol->num_bonds);
+    double BIC = shannon_entropy(bond_counts, 4, edges);
 
     /* ===== Neighborhood Complexity ===== */
     /* Based on degree distribution */
-    int degree_counts[16] = {0};
+    int degree_counts[MAX_NEIGHBORS + 1] = {0};
     for (int i = 0; i < n; i++) {
         if (mol->atoms[i].element == ELEM_H) continue;
-        int d = get_heavy_degree(mol, i);
-        if (d >= 0 && d < 16) degree_counts[d]++;
+        int d = heavy_degree(mol, &mol->atoms[i]);
+        degree_counts[d]++;
     }
-    double NC = shannon_entropy(degree_counts, 16, n_heavy);
+    double NC = shannon_entropy(degree_counts, MAX_NEIGHBORS + 1, n_heavy);
 
     /* ===== Ring Information Content ===== */
     /* Based on ring size distribution */
-    int ring_counts[16] = {0};
-    for (int r = 0; r < mol->num_rings && r < 64; r++) {
+    int ring_counts[MAX_RING_SIZE + 1] = {0};
+    for (int r = 0; r < mol->num_rings; r++) {
         int size = mol->rings[r].size;
-        if (size >= 3 && size < 16) ring_counts[size]++;
+        if (size >= 3 && size <= MAX_RING_SIZE) ring_counts[size]++;
     }
-    double RIC = shannon_entropy(ring_counts, 16, mol->num_rings);
+    double RIC = shannon_entropy(ring_counts, MAX_RING_SIZE + 1, mol->num_rings);
 
     /* ===== Heteroatom Information Content ===== */
     /* Based on heteroatom type distribution */
-    int hetero_counts[16] = {0};
-    int n_hetero = 0;
-    for (int i = 0; i < n; i++) {
-        element_t e = mol->atoms[i].element;
-        if (e != ELEM_C && e != ELEM_H) {
-            int idx = 0;
-            switch (e) {
-                case ELEM_N: idx = 0; break;
-                case ELEM_O: idx = 1; break;
-                case ELEM_S: idx = 2; break;
-                case ELEM_P: idx = 3; break;
-                case ELEM_F: idx = 4; break;
-                case ELEM_Cl: idx = 5; break;
-                case ELEM_Br: idx = 6; break;
-                case ELEM_I: idx = 7; break;
-                default: idx = 8; break;
-            }
-            hetero_counts[idx]++;
-            n_hetero++;
-        }
-    }
-    double HIC = shannon_entropy(hetero_counts, 9, n_hetero);
+    int n_hetero = n_heavy - elem_counts[ELEM_C];
+    elem_counts[ELEM_C] = 0;
+    double HIC = shannon_entropy(elem_counts, ELEM_Og + 1, n_hetero);
 
-    /* ===== Molecular Complexity Index ===== */
-    /* Bertz complexity: based on symmetry and bonding */
-    double Bertz = 2 * n_heavy * IC[1] + mol->num_bonds * BIC;
+    double connections;
+    if (!bertz_connections(mol, &connections)) return -1;
 
     /* Store results */
     int idx = 0;
@@ -294,7 +279,7 @@ int descriptors_compute_ic_all(const molecule_t* mol, descriptor_value_t* values
     values[idx++].d = NC;       /* 16: Neighborhood Complexity */
     values[idx++].d = RIC;      /* 17: Ring Info Content */
     values[idx++].d = HIC;      /* 18: Heteroatom Info Content */
-    values[idx++].d = Bertz;    /* 19: Bertz Complexity */
+    values[idx++].d = TIC0 + connections;    /* 19: Bertz Complexity */
     values[idx++].d = (double)n_heavy;              /* 20: n for reference */
     values[idx++].d = log2n;                        /* 21: log2(n) */
     values[idx++].d = (n_heavy > 0) ? IC[1] * n_heavy : 0.0;  /* 22: Scaled IC1 */
@@ -307,22 +292,11 @@ int descriptors_compute_ic_all(const molecule_t* mol, descriptor_value_t* values
  * Individual Descriptor Functions with Caching
  * ============================================================================ */
 
-static _Thread_local const molecule_t* ic_cached_mol = NULL;
-static _Thread_local descriptor_value_t ic_cached_values[NUM_IC_DESCRIPTORS];
-
-static inline void ensure_ic_computed(const molecule_t* mol) {
-    if (ic_cached_mol != mol) {
-        descriptors_compute_ic_all(mol, ic_cached_values);
-        ic_cached_mol = mol;
-    }
-}
+DEFINE_DESCRIPTOR_CACHE(descriptors_compute_ic_all, NUM_IC_DESCRIPTORS)
 
 #define DEFINE_IC_FUNC(name, idx) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_ic_computed(mol); \
-    value->d = ic_cached_values[idx].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, idx, value); \
 }
 
 DEFINE_IC_FUNC(ic0, 0)
@@ -344,7 +318,9 @@ DEFINE_IC_FUNC(bic, 15)
 DEFINE_IC_FUNC(nc, 16)
 DEFINE_IC_FUNC(ric, 17)
 DEFINE_IC_FUNC(hic, 18)
-DEFINE_IC_FUNC(bertz, 19)
+cchem_status_t descriptor_bertz(const molecule_t* mol, descriptor_value_t* value) {
+    return cached_value(mol, 19, value);
+}
 DEFINE_IC_FUNC(ic_n, 20)
 DEFINE_IC_FUNC(ic_log2n, 21)
 DEFINE_IC_FUNC(ic1_scaled, 22)
@@ -393,7 +369,7 @@ void descriptors_register_infocontent(void) {
     REGISTER_IC("NeighborComplexity", "Neighborhood complexity", desc_nc);
     REGISTER_IC("RingIC", "Ring information content", desc_ric);
     REGISTER_IC("HeteroIC", "Heteroatom information content", desc_hic);
-    REGISTER_IC("BertzCT", "Bertz complexity index", desc_bertz);
+    REGISTER_IC("BertzCT", "Bertz complexity index", descriptor_bertz);
 
     /* Reference values */
     REGISTER_IC("IC_N", "Number of atoms for IC", desc_ic_n);

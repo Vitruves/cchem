@@ -160,6 +160,34 @@ TEST(aromatize_already_aromatic_unchanged) {
     PASS();
 }
 
+TEST(ring_donors_preserve_valence) {
+    const struct { const char* smiles; bool aromatic; } cases[] = {
+        {"P1C=CC=C1", true}, {"N1C=CC=C1", true}, {"[N]1C=CC=C1", false},
+        {"b1ccccc1", true}, {"[bH-]1ccccc1", true}, {"[b-]1ccccc1", false},
+        {"[c-]1ccccc1", true}, {"[n+]1ccccc1", false}, {"c1cc[te]c1", true},
+        {"[siH]1ccccc1", true}, {"[SiH-]1=CC=CC=C1", false}, {"[as]1ccccc1", false}
+    };
+    char err[256];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        molecule_t* mol = smiles_to_molecule(cases[i].smiles, err, sizeof(err));
+        ASSERT(mol && mol->num_rings == 1 && mol->rings[0].aromatic == cases[i].aromatic);
+        for (int kek = 0; kek <= 1; kek++) {
+            canon_options_t opts = CANON_OPTIONS_DEFAULT;
+            opts.kekulize = kek;
+            char* written = smiles_canonicalize(cases[i].smiles, &opts, err, sizeof(err));
+            ASSERT(written);
+            molecule_t* other = smiles_to_molecule(written, err, sizeof(err));
+            ASSERT(other && other->num_rings == 1 && other->rings[0].aromatic == cases[i].aromatic);
+            ASSERT(molecule_calc_weight(mol) == molecule_calc_weight(other));
+            ASSERT(mol->total_charge == other->total_charge);
+            molecule_free(other);
+            free(written);
+        }
+        molecule_free(mol);
+    }
+    PASS();
+}
+
 /* =========================================================================
  * Kekulize Tests
  * ========================================================================= */
@@ -196,7 +224,8 @@ TEST(neutralize_phenolate_to_phenol) {
     char* result = smiles_sanitize("c1ccc([O-])cc1", SANITIZE_NEUTRALIZE,
                                     error_buf, sizeof(error_buf));
     ASSERT(result != NULL);
-    ASSERT_STR_EQ("c1ccccc1O", result);
+    ASSERT_STR_EQ("Oc1ccccc1", result);
+    ASSERT(smiles_are_equivalent("c1ccccc1O", result));
     free(result);
     PASS();
 }
@@ -354,8 +383,109 @@ TEST(remove_h_explicit_hydrogens) {
     for (int i = 0; i < mol->num_atoms; i++) {
         if (mol->atoms[i].element == ELEM_H) final_h_count++;
     }
-    ASSERT(final_h_count < initial_h_count);
+    ASSERT(final_h_count == 0);
+    ASSERT(molecule_calc_weight(mol) == 32.042);
 
+    molecule_free(mol);
+    PASS();
+}
+
+TEST(hydrogen_conversion_preserves_descriptors) {
+    const char* inputs[] = {
+        "[NH4+]", "[H][NH3+]", "[13CH3]C", "[CH3]", "[H]O[2H]", "[H][H]", "[2HH]",
+        "[H+].[Cl-]", "[Na+].[H-]", "[nH]1cccc1", "[H]S([H])(C)C", "C[C@H](N)C(=O)O",
+        "[NH3+]CC(=O)[O-]", "[H]Oc1ccccc1.[K+]", "F/C=C/C(=O)NCC"
+    };
+    const char* names[] = {
+        "HydrogenCount", "HeavyAtomCount", "HeteroatomCount", "TotalBondCount",
+        "SingleBondCount", "DoubleBondCount", "TripleBondCount", "AromaticBondCount",
+        "RingBondCount", "RingCount", "RingAtomCount", "FragmentCount", "NetCharge",
+        "FormalChargeCount", "NumValenceElectrons", "NumRadicalElectrons", "UnsaturationCount",
+        "HBondDonorCount", "HBondAcceptorCount", "RotatableBondCount",
+        "ChiralCenterCount", "StereoDoubleBondCount", "MolecularWeight", "HeavyAtomMolWt", "ExactMass"
+    };
+    enum { N = sizeof(names) / sizeof(*names) };
+    descriptor_value_t expected[N], actual[N];
+    descriptors_init();
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(*inputs); i++) {
+        molecule_t* mol = smiles_to_molecule(inputs[i], NULL, 0);
+        ASSERT(mol);
+        ASSERT(descriptors_compute_batch(mol, names, N, expected) == CCHEM_OK);
+        ASSERT(expected[19].i == molecule_num_rotatable_bonds(mol));
+        for (int step = 0; step < 4; step++) {
+            if (step < 2) {
+                ASSERT(molecule_add_explicit_h(mol) == CCHEM_OK);
+                ASSERT(mol->num_atoms == expected[0].i + expected[1].i);
+            } else {
+                ASSERT(molecule_remove_explicit_h(mol, NULL) == CCHEM_OK);
+            }
+            ASSERT(mol->total_charge == expected[12].i);
+            ASSERT(mol->molecular_weight == expected[22].d);
+            molecule_calc_implicit_h(mol);
+            ASSERT(molecule_validate(mol) == CCHEM_OK);
+            ASSERT(mol->rings_computed && mol->fragment_ids);
+            ASSERT(mol->num_fragments == expected[11].i);
+            char* written = molecule_to_canonical_smiles(mol, NULL);
+            ASSERT(written);
+            molecule_t* reread = smiles_to_molecule(written, NULL, 0);
+            ASSERT(reread);
+            for (int pass = 0; pass < 2; pass++) {
+                ASSERT(descriptors_compute_batch(pass ? reread : mol, names, N, actual) == CCHEM_OK);
+                for (int j = 0; j < N; j++) {
+                    bool match = descriptor_get(names[j])->value_type == DESC_VALUE_INT ?
+                        actual[j].i == expected[j].i : actual[j].d == expected[j].d;
+                    if (!match) printf("%s -> %s (%s) ", inputs[i], written, names[j]);
+                    ASSERT(match);
+                }
+            }
+            free(written);
+            molecule_free(reread);
+        }
+        molecule_free(mol);
+    }
+    descriptors_cleanup();
+    PASS();
+}
+
+TEST(neutralization_updates_composition) {
+    const char* inputs[][2] = {
+        {"CC[NH3+]", "CCN"}, {"[H][N+]([H])([H])[H]", "N"}, {"[OH-]", "O"},
+        {"CC(=O)[O-]", "CC(=O)O"}, {"[NH3+]CC(=O)[O-]", "NCC(=O)O"},
+        {"C[N+](=O)[O-]", "C[N+](=O)[O-]"}, {"[O-][n+]1ccccc1", "[O-][n+]1ccccc1"}
+    };
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(*inputs); i++) {
+        molecule_t* mol = smiles_to_molecule(inputs[i][0], NULL, 0);
+        molecule_t* ref = smiles_to_molecule(inputs[i][1], NULL, 0);
+        ASSERT(mol && ref);
+        ASSERT(molecule_neutralize(mol, NULL) == CCHEM_OK);
+        ASSERT(mol->total_charge == ref->total_charge);
+        ASSERT(mol->molecular_weight == ref->molecular_weight);
+        ASSERT(molecule_calc_charge(mol) == molecule_calc_charge(ref));
+        ASSERT(molecule_calc_weight(mol) == molecule_calc_weight(ref));
+        ASSERT(molecule_exact_mass(mol) == molecule_exact_mass(ref));
+        molecule_calc_implicit_h(mol);
+        ASSERT(molecule_calc_weight(mol) == molecule_calc_weight(ref));
+        ASSERT(molecule_validate(mol) == CCHEM_OK);
+        molecule_free(mol);
+        molecule_free(ref);
+    }
+    PASS();
+}
+
+TEST(fragment_removal_refreshes_indices) {
+    molecule_t* mol = smiles_to_molecule("C1CC1.[Na+].Oc1ccccc1", NULL, 0);
+    ASSERT(mol && mol->num_rings == 2);
+    ASSERT(molecule_keep_fragment(mol, 2) == CCHEM_OK);
+    ASSERT(mol->num_fragments == 1 && mol->num_rings == 1);
+    ASSERT(mol->rings[0].size == 6 && mol->rings[0].aromatic);
+    ASSERT(molecule_calc_weight(mol) == 94.113);
+    ASSERT(mol->molecular_weight == 94.113 && mol->total_charge == 0);
+    ASSERT(molecule_calc_charge(mol) == 0);
+    for (int j = 0; j < mol->rings[0].size; j++) {
+        int idx = mol->rings[0].atoms[j];
+        ASSERT(idx > 0 && idx < mol->num_atoms);
+        ASSERT(mol->atoms[idx].ring_count == 1 && mol->fragment_ids[idx] == 0);
+    }
     molecule_free(mol);
     PASS();
 }
@@ -387,7 +517,8 @@ TEST(complete_sanitize_potassium_phenolate) {
                                     SANITIZE_COMPLETE,
                                     error_buf, sizeof(error_buf));
     ASSERT(result != NULL);
-    ASSERT_STR_EQ("c1ccccc1O", result);
+    ASSERT_STR_EQ("Oc1ccccc1", result);
+    ASSERT(smiles_are_equivalent("c1ccccc1O", result));
     free(result);
     PASS();
 }
@@ -440,6 +571,33 @@ TEST(fragment_info_multiple_fragments) {
     ASSERT(num_frags == 3);
     ASSERT(largest_atoms == 6);  /* Benzene has 6 heavy atoms */
 
+    molecule_free(mol);
+    PASS();
+}
+
+TEST(fragment_heavy_atom_definition) {
+    molecule_t* mol = smiles_to_molecule("[3*]C[12*].CC", NULL, 0);
+    ASSERT(mol);
+    int largest, heavy;
+    ASSERT(molecule_get_fragment_info(mol, NULL, &largest, &heavy) == CCHEM_OK);
+    ASSERT(largest == 1 && heavy == 2);
+    ASSERT(molecule_unsalt(mol, NULL) == CCHEM_OK);
+    ASSERT(mol->num_atoms == 2 && molecule_num_heavy_atoms(mol) == 2);
+    ASSERT(mol->molecular_weight == 30.07);
+    ASSERT(molecule_add_atom(mol, ELEM_O) == 2);
+    /* A connectivity edit invalidates all previously assigned fragment IDs. */
+    ASSERT(!molecule_fragment_is_organic(mol, 0));
+    ASSERT(molecule_find_fragments(mol) == CCHEM_OK);
+    ASSERT(molecule_fragment_is_organic(mol, 0));
+    ASSERT(!molecule_fragment_is_organic(mol, 1));
+    molecule_free(mol);
+
+    mol = smiles_to_molecule("[H][H].[2H][2H]", NULL, 0);
+    ASSERT(mol);
+    ASSERT(molecule_get_fragment_info(mol, NULL, &largest, &heavy) == CCHEM_OK);
+    ASSERT(largest == 0 && heavy == 0);
+    ASSERT(molecule_unsalt(mol, NULL) == CCHEM_OK);
+    ASSERT(mol->num_atoms == 2 && mol->molecular_weight == 2.016);
     molecule_free(mol);
     PASS();
 }
@@ -591,6 +749,7 @@ int main(void) {
     RUN_TEST(aromatize_pyridine);
     RUN_TEST(aromatize_naphthalene);
     RUN_TEST(aromatize_already_aromatic_unchanged);
+    RUN_TEST(ring_donors_preserve_valence);
 
     printf("\nKekulize Tests:\n");
     RUN_TEST(kekulize_benzene_aromatic_to_kekule);
@@ -601,6 +760,7 @@ int main(void) {
     RUN_TEST(neutralize_ammonium_to_amine);
     RUN_TEST(neutralize_carboxylate);
     RUN_TEST(neutralize_preserve_quaternary_nitrogen);
+    RUN_TEST(neutralization_updates_composition);
 
     printf("\nRemove Stereo Tests:\n");
     RUN_TEST(remove_stereo_ez_double_bond);
@@ -614,6 +774,8 @@ int main(void) {
 
     printf("\nRemove H Tests:\n");
     RUN_TEST(remove_h_explicit_hydrogens);
+    RUN_TEST(hydrogen_conversion_preserves_descriptors);
+    RUN_TEST(fragment_removal_refreshes_indices);
 
     printf("\nComplete Sanitization Tests:\n");
     RUN_TEST(complete_sanitize_drug_salt);
@@ -623,6 +785,7 @@ int main(void) {
     printf("\nFragment Function Tests:\n");
     RUN_TEST(fragment_info_single_fragment);
     RUN_TEST(fragment_info_multiple_fragments);
+    RUN_TEST(fragment_heavy_atom_definition);
     RUN_TEST(fragment_is_salt_sodium);
     RUN_TEST(fragment_is_organic);
 

@@ -69,6 +69,7 @@ typedef enum {
 #define MAX_RINGS 1000
 #define MAX_RING_SIZE 100
 #define MAX_NEIGHBORS 10
+#define MAX_BRACKET_H 9       /* SMILES H count is one digit */
 #define MAX_SMILES_LENGTH 100000
 #define MAX_ELEMENT_LENGTH 3
 

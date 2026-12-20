@@ -65,6 +65,30 @@ TEST(preserve_chirality) {
     tests_passed++;
 }
 
+TEST(stereo_neighbor_order) {
+    /* From-atom, bracket H, ring numbers and branches must follow their
+     * positions in the corresponding input and output strings. */
+    ASSERT_TRUE(smiles_are_equivalent("[C@H](F)(Cl)Br", "F[C@@H](Cl)Br"));
+    ASSERT_FALSE(smiles_are_equivalent("[C@H](F)(Cl)Br", "F[C@H](Cl)Br"));
+    ASSERT_TRUE(smiles_are_equivalent("C1OC[C@H](C)C1", "C[C@@H]1CCOC1"));
+    ASSERT_FALSE(smiles_are_equivalent("C1OC[C@H](C)C1", "C[C@H]1CCOC1"));
+    ASSERT_TRUE(smiles_are_equivalent("C1OS1", "S1CO1"));
+    tests_passed++;
+}
+
+TEST(stereo_reference_bonds) {
+    char error[256];
+    molecule_t* mol = smiles_to_molecule("Cl/C(F)=C(Br)/I", error, sizeof(error));
+    ASSERT_NOT_NULL(mol);
+    int db = atom_get_bond_to(&mol->atoms[1], 3);
+    ASSERT_EQ(stereo_calc_ez(mol, db, 0, 5), STEREO_TRANS);
+    ASSERT_EQ(stereo_calc_ez(mol, db, 0, 4), STEREO_CIS);
+    ASSERT_EQ(stereo_calc_ez(mol, db, 2, 4), STEREO_TRANS);
+    ASSERT_EQ(stereo_calc_ez(mol, db, 0, 0), STEREO_NONE);
+    molecule_free(mol);
+    tests_passed++;
+}
+
 TEST(alanine_enantiomers) {
     char error_buf[256];
 
@@ -117,6 +141,13 @@ TEST(cis_trans_butene) {
 
     /* Should be different */
     ASSERT_STR_NE(e_butene, z_butene);
+    ASSERT_TRUE(smiles_are_equivalent("C/C=C/C", "C\\C=C\\C"));
+    ASSERT_TRUE(smiles_are_equivalent("C/C=C\\C", "C\\C=C/C"));
+    ASSERT_TRUE(smiles_are_equivalent("F/C=C/Cl", "Cl/C=C/F"));
+    ASSERT_TRUE(smiles_are_equivalent("C/C=C/C=C/C", "C\\C=C\\C=C\\C"));
+    ASSERT_FALSE(smiles_are_equivalent("C/C=C/C=C/C", "C\\C=C/C=C\\C"));
+    ASSERT_TRUE(smiles_are_equivalent("C/C=C/C(O)/C=C/C", "C\\C=C\\C(O)/C=C/C"));
+    ASSERT_TRUE(smiles_are_equivalent("C1CCC/C=C/CCC1", "C1CCC\\C=C\\CCC1"));
 
     free(e_butene);
     free(z_butene);
@@ -134,6 +165,18 @@ TEST(no_stereo_option) {
     ASSERT_NOT_NULL(canonical);
     /* With stereo disabled, should not have @ */
     ASSERT_FALSE(has_chirality(canonical));
+    free(canonical);
+
+    canonical = smiles_canonicalize("C/C=C\\C", &opts, error_buf, sizeof(error_buf));
+    ASSERT_NOT_NULL(canonical);
+    ASSERT_TRUE(strcmp(canonical, "CC=CC") == 0);
+    free(canonical);
+
+    opts = CANON_OPTIONS_DEFAULT;
+    opts.use_isomeric = false;
+    canonical = smiles_canonicalize("C/C=C/[C@H](F)Cl", &opts, error_buf, sizeof(error_buf));
+    ASSERT_NOT_NULL(canonical);
+    ASSERT_TRUE(strpbrk(canonical, "@/\\") == NULL);
     free(canonical);
     tests_passed++;
 }
@@ -296,6 +339,41 @@ TEST(menthol_stereochemistry) {
     tests_passed++;
 }
 
+TEST(canonical_stereo_invariance) {
+    /* Canonical E/Z slash placement regardless of which substituent carried slash */
+    ASSERT_TRUE(smiles_are_equivalent("C(/C(=O)NC)=C(C)\\c1ccccc1",
+                                      "C(/C(=O)NC)=C(/C)c1ccccc1"));
+    ASSERT_TRUE(smiles_are_equivalent("c1ccccc1/C(=N\\O)NC",
+                                      "c1ccccc1C(=N\\O)/NC"));
+    ASSERT_TRUE(smiles_are_equivalent("N#C/N=[N+](/c1ccccc1)\\[O-]",
+                                      "N#C\\N=[N+](c1ccccc1)/[O-]"));
+    /* Symmetric E/Z round-trip stability */
+    ASSERT_TRUE(smiles_are_equivalent("O=C(/C=C/C(=O)c1ccccc1)c1ccccc1",
+                                      "O=C(\\C=C\\C(=O)c1ccccc1)c1ccccc1"));
+    /* Exocyclic double bond on aromatic ring */
+    ASSERT_TRUE(smiles_are_equivalent("CC(=O)/N=c1\\sc(S(N)(=O)=O)nn1C",
+                                      "CC(=O)\\N=c1/sc(S(N)(=O)=O)nn1C"));
+    ASSERT_FALSE(smiles_are_equivalent("CC(=O)/N=c1\\sc(S(N)(=O)=O)nn1C",
+                                       "CC(=O)/N=c1/sc(S(N)(=O)=O)nn1C"));
+    /* Non-stereogenic double bond strips spurious slashes */
+    ASSERT_TRUE(smiles_are_equivalent("C/C=C(C)/C", "CC=C(C)C"));
+
+    /* Stereo-aware symmetry tie-breaking: meso, dependent ring stereo, multi-fragment */
+    ASSERT_TRUE(smiles_are_equivalent("O=C(O)[C@H](O)[C@H](O)C(=O)O",
+                                      "O=C(O)[C@@H](O)[C@@H](O)C(=O)O"));
+    ASSERT_FALSE(smiles_are_equivalent("O=C(O)[C@H](O)[C@@H](O)C(=O)O",
+                                       "O=C(O)[C@@H](O)[C@H](O)C(=O)O"));
+    ASSERT_TRUE(smiles_are_equivalent("C[C@H]1CC[C@H](O)CC1",
+                                      "O[C@@H]1CC[C@@H](C)CC1"));
+    ASSERT_FALSE(smiles_are_equivalent("C[C@H]1CC[C@H](O)CC1",
+                                       "C[C@H]1CC[C@@H](O)CC1"));
+    ASSERT_TRUE(smiles_are_equivalent("C[C@H](F)Cl.C[C@@H](F)Cl",
+                                      "C[C@@H](F)Cl.C[C@H](F)Cl"));
+    ASSERT_TRUE(smiles_are_equivalent("C/C=C/C.C/C=C\\C",
+                                      "C/C=C\\C.C/C=C/C"));
+    tests_passed++;
+}
+
 int main(void) {
     printf("Running stereochemistry tests...\n\n");
 
@@ -306,6 +384,8 @@ int main(void) {
 
     printf("\nPreservation:\n");
     RUN_TEST(preserve_chirality);
+    RUN_TEST(stereo_neighbor_order);
+    RUN_TEST(stereo_reference_bonds);
     RUN_TEST(alanine_enantiomers);
     RUN_TEST(cis_trans_butene);
     RUN_TEST(no_stereo_option);
@@ -322,6 +402,7 @@ int main(void) {
     RUN_TEST(double_bond_stereo_detect);
     RUN_TEST(chirality_inversion);
     RUN_TEST(menthol_stereochemistry);
+    RUN_TEST(canonical_stereo_invariance);
 
     printf("\n");
     printf("Tests passed: %d\n", tests_passed);

@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
-#include "cchem/utils/descriptors.h"
+#include "cache.h"
 #include "cchem/canonicalizer/molecule.h"
 #include "cchem/canonicalizer/atom.h"
 #include "cchem/canonicalizer/bond.h"
@@ -37,132 +37,9 @@
 /* Total Zagreb-related descriptors */
 #define NUM_ZAGREB_DESCRIPTORS 24
 
-/* Maximum atoms for stack allocation */
-#define MAX_ATOMS_STACK 256
+#include "distances.h"
+#include "chemistry.h"
 
-/* ============================================================================
- * Valence Electron Counts for Valence Degree
- * ============================================================================ */
-
-static const int VALENCE_ELECTRONS[] = {
-    [ELEM_H]  = 1,  [ELEM_C]  = 4,  [ELEM_N]  = 5,
-    [ELEM_O]  = 6,  [ELEM_F]  = 7,  [ELEM_P]  = 5,
-    [ELEM_S]  = 6,  [ELEM_Cl] = 7,  [ELEM_Br] = 7,
-    [ELEM_I]  = 7,  [ELEM_Si] = 4,  [ELEM_B]  = 3,
-    [ELEM_Se] = 6,  [ELEM_As] = 5,
-};
-
-static inline int get_valence_electrons(element_t elem) {
-    if (elem <= 0 || elem >= 128) return 4;
-    int v = VALENCE_ELECTRONS[elem];
-    return (v > 0) ? v : 4;
-}
-
-/* ============================================================================
- * Degree Calculations
- * ============================================================================ */
-
-/**
- * Get vertex degree (number of heavy atom neighbors)
- */
-static int get_degree(const molecule_t* mol, int atom_idx) {
-    const atom_t* atom = &mol->atoms[atom_idx];
-    int degree = 0;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element != ELEM_H) {
-            degree++;
-        }
-    }
-    return degree;
-}
-
-/**
- * Get valence degree: (Zv - h) where Zv = valence electrons, h = attached H
- */
-static double get_valence_degree(const molecule_t* mol, int atom_idx) {
-    const atom_t* atom = &mol->atoms[atom_idx];
-    int zv = get_valence_electrons(atom->element);
-    int h = atom->implicit_h_count;
-    for (int i = 0; i < atom->num_neighbors; i++) {
-        if (mol->atoms[atom->neighbors[i]].element == ELEM_H) h++;
-    }
-    double dv = (double)(zv - h);
-    return (dv > 0) ? dv : 0.1;  /* Avoid zero */
-}
-
-/* ============================================================================
- * Distance Matrix for Balaban J Index
- * ============================================================================ */
-
-/**
- * Compute shortest path distance matrix using Floyd-Warshall.
- * Only considers heavy atoms.
- */
-static void compute_distance_sum(const molecule_t* mol,
-                                  const int* heavy_idx, int n_heavy,
-                                  double* dist_sum) {
-    if (n_heavy == 0) return;
-
-    /* Allocate distance matrix */
-    int* dist = (int*)alloca(n_heavy * n_heavy * sizeof(int));
-
-    /* Initialize: infinity for disconnected, 0 for self */
-    for (int i = 0; i < n_heavy * n_heavy; i++) {
-        dist[i] = 9999;
-    }
-    for (int i = 0; i < n_heavy; i++) {
-        dist[i * n_heavy + i] = 0;
-    }
-
-    /* Create reverse mapping */
-    int* reverse = (int*)alloca(mol->num_atoms * sizeof(int));
-    memset(reverse, -1, mol->num_atoms * sizeof(int));
-    for (int i = 0; i < n_heavy; i++) {
-        reverse[heavy_idx[i]] = i;
-    }
-
-    /* Set distances for edges */
-    for (int b = 0; b < mol->num_bonds; b++) {
-        const bond_t* bond = &mol->bonds[b];
-        int i = reverse[bond->atom1];
-        int j = reverse[bond->atom2];
-        if (i >= 0 && j >= 0) {
-            dist[i * n_heavy + j] = 1;
-            dist[j * n_heavy + i] = 1;
-        }
-    }
-
-    /* Floyd-Warshall */
-    for (int k = 0; k < n_heavy; k++) {
-        for (int i = 0; i < n_heavy; i++) {
-            for (int j = 0; j < n_heavy; j++) {
-                if (dist[i * n_heavy + k] + dist[k * n_heavy + j] < dist[i * n_heavy + j]) {
-                    dist[i * n_heavy + j] = dist[i * n_heavy + k] + dist[k * n_heavy + j];
-                }
-            }
-        }
-    }
-
-    /* Compute distance sum for each atom */
-    for (int i = 0; i < n_heavy; i++) {
-        double sum = 0.0;
-        for (int j = 0; j < n_heavy; j++) {
-            if (dist[i * n_heavy + j] < 9999) {
-                sum += dist[i * n_heavy + j];
-            }
-        }
-        dist_sum[i] = sum;
-    }
-}
-
-/* ============================================================================
- * Zagreb and Related Indices Computation
- * ============================================================================ */
-
-/**
- * Compute all Zagreb-related descriptors.
- * Returns 24 values.
- */
 int descriptors_compute_zagreb_all(const molecule_t* mol, descriptor_value_t* values) {
     if (!mol || !values) return -1;
 
@@ -179,31 +56,8 @@ int descriptors_compute_zagreb_all(const molecule_t* mol, descriptor_value_t* va
 
     if (n_heavy == 0) return NUM_ZAGREB_DESCRIPTORS;
 
-    /* Build heavy atom index and compute degrees */
-    int* heavy_idx = (int*)alloca(n_heavy * sizeof(int));
-    int* degrees = (int*)alloca(n_heavy * sizeof(int));
-    double* val_degrees = (double*)alloca(n_heavy * sizeof(double));
-    double* dist_sums = (double*)alloca(n_heavy * sizeof(double));
-
-    int idx = 0;
-    for (int i = 0; i < mol->num_atoms; i++) {
-        if (mol->atoms[i].element != ELEM_H) {
-            heavy_idx[idx] = i;
-            degrees[idx] = get_degree(mol, i);
-            val_degrees[idx] = get_valence_degree(mol, i);
-            idx++;
-        }
-    }
-
-    /* Create reverse mapping */
-    int* reverse = (int*)alloca(mol->num_atoms * sizeof(int));
-    memset(reverse, -1, mol->num_atoms * sizeof(int));
-    for (int i = 0; i < n_heavy; i++) {
-        reverse[heavy_idx[i]] = i;
-    }
-
-    /* Compute distance sums for Balaban J */
-    compute_distance_sum(mol, heavy_idx, n_heavy, dist_sums);
+    const distance_stats_t* stats = distance_stats(mol);
+    if (!stats) return -1;
 
     /* ===== Vertex-based indices ===== */
 
@@ -211,9 +65,18 @@ int descriptors_compute_zagreb_all(const molecule_t* mol, descriptor_value_t* va
     double M1v = 0.0;  /* Valence First Zagreb */
     double M1_3 = 0.0; /* Cubic First Zagreb: Σ d_i³ */
 
-    for (int i = 0; i < n_heavy; i++) {
-        int d = degrees[i];
-        double dv = val_degrees[i];
+    double M1_mod = 0, M2_mod = 0, NK = 1;
+    for (int i = 0; i < mol->num_atoms; i++) {
+        const atom_t* a = &mol->atoms[i];
+        if (a->element == ELEM_H) continue;
+        int d = heavy_degree(mol, a);
+        double dv = valence_delta(mol, a);
+        if (d > 0) {
+            M1_mod += 1.0 / (d * d);
+        }
+        /* The Narumi-Katayama index is the product of vertex degrees.
+         * Isolated vertices make it zero, including in mixtures. */
+        NK = d ? NK * d : 0;
         M1 += (double)(d * d);
         M1v += dv * dv;
         M1_3 += (double)(d * d * d);
@@ -229,23 +92,18 @@ int descriptors_compute_zagreb_all(const molecule_t* mol, descriptor_value_t* va
     double ABC = 0.0;     /* Atom-Bond Connectivity */
     double GA = 0.0;      /* Geometric-Arithmetic */
     double AZI = 0.0;     /* Augmented Zagreb */
-    double Balaban_sum = 0.0;  /* Balaban J numerator */
 
     int num_edges = 0;
 
     for (int b = 0; b < mol->num_bonds; b++) {
         const bond_t* bond = &mol->bonds[b];
-        int i = reverse[bond->atom1];
-        int j = reverse[bond->atom2];
-
-        if (i < 0 || j < 0) continue;  /* Skip bonds to H */
-
+        const atom_t* a = &mol->atoms[bond->atom1];
+        const atom_t* b_atom = &mol->atoms[bond->atom2];
+        if (a->element == ELEM_H || b_atom->element == ELEM_H) continue;
         num_edges++;
-
-        int di = degrees[i];
-        int dj = degrees[j];
-        double dvi = val_degrees[i];
-        double dvj = val_degrees[j];
+        int di = heavy_degree(mol, a), dj = heavy_degree(mol, b_atom);
+        double dvi = valence_delta(mol, a), dvj = valence_delta(mol, b_atom);
+        M2_mod += 1.0 / (di * dj);
 
         /* Second Zagreb */
         M2 += (double)(di * dj);
@@ -282,69 +140,9 @@ int descriptors_compute_zagreb_all(const molecule_t* mol, descriptor_value_t* va
             AZI += term * term * term;
         }
 
-        /* Balaban J: 1/√(dist_sum_i × dist_sum_j) */
-        if (dist_sums[i] > 0 && dist_sums[j] > 0) {
-            Balaban_sum += 1.0 / sqrt(dist_sums[i] * dist_sums[j]);
-        }
     }
-
-    /* Balaban J index: J = m/(μ+1) × Σ 1/√(si × sj)
-     * where μ = cyclomatic number = m - n + 1 (for connected graph) */
-    int cyclomatic = num_edges - n_heavy + 1;
+    int cyclomatic = num_edges - n_heavy + stats->components;
     if (cyclomatic < 0) cyclomatic = 0;
-    double Balaban_J = 0.0;
-    if (cyclomatic + 1 > 0 && num_edges > 0) {
-        Balaban_J = (double)num_edges / (double)(cyclomatic + 1) * Balaban_sum;
-    }
-
-    /* ===== Additional indices ===== */
-
-    /* Modified First Zagreb: Σ 1/d_i² */
-    double M1_mod = 0.0;
-    for (int i = 0; i < n_heavy; i++) {
-        if (degrees[i] > 0) {
-            M1_mod += 1.0 / (double)(degrees[i] * degrees[i]);
-        }
-    }
-
-    /* Modified Second Zagreb: Σ 1/(d_i × d_j) */
-    double M2_mod = 0.0;
-    for (int b = 0; b < mol->num_bonds; b++) {
-        const bond_t* bond = &mol->bonds[b];
-        int i = reverse[bond->atom1];
-        int j = reverse[bond->atom2];
-        if (i >= 0 && j >= 0 && degrees[i] > 0 && degrees[j] > 0) {
-            M2_mod += 1.0 / (double)(degrees[i] * degrees[j]);
-        }
-    }
-
-    /* Narumi-Katayama (simple version): log of product of degrees */
-    double NK = 0.0;
-    for (int i = 0; i < n_heavy; i++) {
-        if (degrees[i] > 0) {
-            NK += log((double)degrees[i]);
-        }
-    }
-
-    /* Wiener index approximation from distance sums */
-    double Wiener = 0.0;
-    for (int i = 0; i < n_heavy; i++) {
-        Wiener += dist_sums[i];
-    }
-    Wiener /= 2.0;  /* Each pair counted twice */
-
-    /* Hyper-Wiener index: W + ΣΣ d(i,j)² / 2 */
-    /* Approximate from distance sums */
-    double HyperWiener = Wiener + Wiener / n_heavy;  /* Simplified approximation */
-
-    /* Average Wiener index */
-    double AvgWiener = (n_heavy > 1) ? 2.0 * Wiener / (n_heavy * (n_heavy - 1)) : 0.0;
-
-    /* Schultz index: Σ (d_i + d_j) × dist(i,j) - simplified */
-    double Schultz = M1 + 2 * M2;  /* Approximate */
-
-    /* Gutman index: Σ d_i × d_j × dist(i,j) */
-    double Gutman = M2 * AvgWiener;  /* Approximate */
 
     /* Store results */
     int out_idx = 0;
@@ -361,13 +159,13 @@ int descriptors_compute_zagreb_all(const molecule_t* mol, descriptor_value_t* va
     values[out_idx++].d = SumConn;      /* 10: Sum Connectivity Index */
     values[out_idx++].d = ABC;          /* 11: Atom-Bond Connectivity */
     values[out_idx++].d = GA;           /* 12: Geometric-Arithmetic */
-    values[out_idx++].d = Balaban_J;    /* 13: Balaban J Index */
-    values[out_idx++].d = NK;           /* 14: Narumi-Katayama */
-    values[out_idx++].d = Wiener;       /* 15: Wiener Index */
-    values[out_idx++].d = HyperWiener;  /* 16: Hyper-Wiener Index */
-    values[out_idx++].d = AvgWiener;    /* 17: Average Wiener */
-    values[out_idx++].d = Schultz;      /* 18: Schultz Index */
-    values[out_idx++].d = Gutman;       /* 19: Gutman Index */
+    values[out_idx++].d = stats->balaban;    /* 13: Balaban J Index */
+    values[out_idx++].d = isfinite(NK) ? NK : NAN; /* 14: Narumi-Katayama */
+    values[out_idx++].d = stats->wiener;       /* 15: Wiener Index */
+    values[out_idx++].d = stats->hyper_wiener;  /* 16: Hyper-Wiener Index */
+    values[out_idx++].d = stats->average;    /* 17: Average Wiener */
+    values[out_idx++].d = stats->schultz;      /* 18: Schultz Index */
+    values[out_idx++].d = stats->gutman;       /* 19: Gutman Index */
     values[out_idx++].d = (double)num_edges;    /* 20: Edge count (for reference) */
     values[out_idx++].d = (double)cyclomatic;   /* 21: Cyclomatic number */
     values[out_idx++].d = (double)n_heavy;      /* 22: Vertex count */
@@ -380,22 +178,11 @@ int descriptors_compute_zagreb_all(const molecule_t* mol, descriptor_value_t* va
  * Individual Descriptor Functions with Caching
  * ============================================================================ */
 
-static _Thread_local const molecule_t* zagreb_cached_mol = NULL;
-static _Thread_local descriptor_value_t zagreb_cached_values[NUM_ZAGREB_DESCRIPTORS];
-
-static inline void ensure_zagreb_computed(const molecule_t* mol) {
-    if (zagreb_cached_mol != mol) {
-        descriptors_compute_zagreb_all(mol, zagreb_cached_values);
-        zagreb_cached_mol = mol;
-    }
-}
+DEFINE_DESCRIPTOR_CACHE(descriptors_compute_zagreb_all, NUM_ZAGREB_DESCRIPTORS)
 
 #define DEFINE_ZAGREB_FUNC(name, idx) \
 static cchem_status_t desc_##name(const molecule_t* mol, descriptor_value_t* value) { \
-    if (!mol || !value) return CCHEM_ERROR_INVALID_INPUT; \
-    ensure_zagreb_computed(mol); \
-    value->d = zagreb_cached_values[idx].d; \
-    return CCHEM_OK; \
+    return cached_value(mol, idx, value); \
 }
 
 DEFINE_ZAGREB_FUNC(zagreb_m1, 0)
