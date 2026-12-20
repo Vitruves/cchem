@@ -197,10 +197,10 @@ class NativeCliTest(unittest.TestCase):
             self.assertIn("cchem", r.stdout)
             self.assertIn("split", r.stdout)
             self.assertIn("depict", r.stdout)
-            if shell == "bash" and shutil.which("bash"):
+            if shell == "bash" and os.name != "nt" and shutil.which("bash"):
                 chk = subprocess.run(["bash", "-n"], input=r.stdout, text=True, capture_output=True)
                 self.assertEqual(chk.returncode, 0, chk.stderr)
-            if shell == "zsh" and shutil.which("zsh"):
+            if shell == "zsh" and os.name != "nt" and shutil.which("zsh"):
                 chk = subprocess.run(["zsh", "-n"], input=r.stdout, text=True, capture_output=True)
                 self.assertEqual(chk.returncode, 0, chk.stderr)
 

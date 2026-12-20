@@ -908,18 +908,31 @@ def cmd_split(args: argparse.Namespace) -> int:
 
 
 def _is_native_binary(path: Path) -> bool:
-    """Check if path is a native compiled executable (not a Python script)."""
+    """Check if path is a native compiled executable (not a Python script or pip launcher)."""
     try:
         with open(path, "rb") as f:
             magic = f.read(4)
-        if magic.startswith(b"#!"):
+            if magic.startswith(b"#!"):
+                return False
+            # ELF, Mach-O (32/64/universal)
+            if magic == b"\x7fELF" or magic in (
+                b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+                b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+                b"\xca\xfe\xba\xbe",
+            ):
+                return True
+            # Windows PE (MZ): reject pip/distlib console-script launchers
+            # which append a small zip containing __main__.py -> pycchem.cli.
+            if magic[:2] == b"MZ":
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                tail_len = min(size, 65536)
+                f.seek(size - tail_len)
+                tail = f.read(tail_len)
+                if b"__main__.py" in tail or b"pycchem.cli" in tail:
+                    return False
+                return True
             return False
-        # ELF, Mach-O (32/64/universal), PE (MZ)
-        return (
-            magic == b"\x7fELF"
-            or magic[:2] == b"MZ"
-            or magic in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
-        )
     except OSError:
         return False
 
@@ -957,6 +970,9 @@ def _find_native_cchem() -> Optional[str]:
 
 def cmd_depict(args: argparse.Namespace) -> int:
     """Depict molecules (delegates to the native cchem binary)."""
+    if os.environ.get("CCHEM_DELEGATING") == "1":
+        _err("Recursive depict delegation detected; set CCHEM_BIN to the native C binary.")
+        return 1
     native = _find_native_cchem()
     if not native:
         _err("The 'depict' command requires the native cchem binary (built with Cairo).")
@@ -974,7 +990,7 @@ def cmd_depict(args: argparse.Namespace) -> int:
     raw = getattr(args, "_raw_subargs", None)
     if raw is None:
         return 1
-    proc = subprocess.run([native, "depict", *raw])
+    proc = subprocess.run([native, "depict", *raw], env={**os.environ, "CCHEM_DELEGATING": "1"})
     return proc.returncode
 
 

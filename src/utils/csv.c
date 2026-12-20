@@ -201,7 +201,7 @@ csv_reader_t* csv_reader_create(const char* filename) {
     csv_reader_t* reader = (csv_reader_t*)calloc(1, sizeof(csv_reader_t));
     if (!reader) return NULL;
 
-    reader->file = fopen(filename, "r");
+    reader->file = fopen(filename, "rb");
     if (!reader->file) {
         snprintf(reader->error_msg, sizeof(reader->error_msg),
                 "Failed to open file: %s", filename);
@@ -354,7 +354,7 @@ csv_writer_t* csv_writer_create(const char* filename) {
     csv_writer_t* writer = (csv_writer_t*)calloc(1, sizeof(csv_writer_t));
     if (!writer) return NULL;
 
-    writer->file = fopen(filename, "w");
+    writer->file = fopen(filename, "wb");
     if (!writer->file) {
         snprintf(writer->error_msg, sizeof(writer->error_msg),
                 "Failed to create file: %s", filename);
