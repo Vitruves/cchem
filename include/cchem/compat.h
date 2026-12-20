@@ -41,6 +41,17 @@ static inline int __builtin_popcountll(unsigned long long x) {
     return (int)__popcnt64(x);
 }
 
+static inline int __builtin_ctzll(unsigned long long x) {
+    unsigned long idx = 0;
+#if defined(_M_X64) || defined(_M_ARM64)
+    return _BitScanForward64(&idx, x) ? (int)idx : 64;
+#else
+    if (_BitScanForward(&idx, (unsigned long)x)) return (int)idx;
+    if (_BitScanForward(&idx, (unsigned long)(x >> 32))) return (int)(idx + 32);
+    return 64;
+#endif
+}
+
 /* Use regular memset */
 #define __builtin_memset memset
 

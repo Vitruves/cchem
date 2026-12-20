@@ -280,6 +280,9 @@ set(CARQUET_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 message(STATUS "Fetching carquet from GitHub...")
 FetchContent_MakeAvailable(carquet)
 message(STATUS "carquet available for Parquet support")
+if(ENABLE_SANITIZERS AND CMAKE_BUILD_TYPE STREQUAL "Debug" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(carquet PRIVATE -fno-sanitize=nonnull-attribute)
+endif()
 
 # Include directories
 include_directories(${CMAKE_SOURCE_DIR}/include)

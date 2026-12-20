@@ -47,7 +47,7 @@ jobs:
           CIBW_ARCHS_LINUX: "x86_64"
           CIBW_MANYLINUX_X86_64_IMAGE: "manylinux_2_28"
           CIBW_ARCHS_WINDOWS: "AMD64"
-          CIBW_BEFORE_BUILD: "pip install cffi 'packaging>=24.2'"
+          CIBW_BEFORE_BUILD: "pip install cffi packaging"
           CIBW_BUILD_VERBOSITY: "1"
           CIBW_TEST_REQUIRES: "pytest"
           CIBW_TEST_EXTRAS: "qsar"

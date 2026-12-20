@@ -4,6 +4,7 @@
  * All queries are fixed at build time. See pycchem/LICENSE-RDKit.txt. */
 #include <stdint.h>
 #include <string.h>
+#include "cchem/compat.h"
 #include "chemistry.h"
 
 enum { Q_DEFAULT, Q_ANY, Q_DOUBLE, Q_TRIPLE, Q_RING, Q_CHAIN_DOUBLE, Q_BOND_COUNT };
