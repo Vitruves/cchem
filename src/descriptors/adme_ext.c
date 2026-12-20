@@ -820,12 +820,12 @@ static cchem_status_t compute_adme_ext(const molecule_t* mol, adme_ext_cache_t* 
     for (int s = 0; s < heavy; s++) {
         if (visited[s]) continue;
         const int16_t* ds = dist + (size_t)s * heavy;
-        int far = s, tail = 0;
+        int farthest = s, tail = 0;
         visited[s] = true;
         queue[tail++] = s;
         for (int head = 0; head < tail; head++) {
             int u = queue[head];
-            if (ds[u] > ds[far]) far = u;
+            if (ds[u] > ds[farthest]) farthest = u;
             for (int e = g->adj_off[u]; e < g->adj_off[u + 1]; e++) {
                 int w = g->adj_to[e];
                 if (visited[w]) continue;
@@ -833,7 +833,7 @@ static cchem_status_t compute_adme_ext(const molecule_t* mol, adme_ext_cache_t* 
                 queue[tail++] = w;
             }
         }
-        const int16_t* df = dist + (size_t)far * heavy;
+        const int16_t* df = dist + (size_t)farthest * heavy;
         for (int k = 0; k < tail; k++) {
             int length = df[queue[k]] + 1;
             if (length > longest_aliph) longest_aliph = length;

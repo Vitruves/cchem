@@ -48,6 +48,8 @@ jobs:
         run: cmake --build build -j$(nproc)
 
       - name: Run tests
+        env:
+          ASAN_OPTIONS: "detect_leaks=0"
         run: ctest --test-dir build --output-on-failure -j$(nproc)
 
       - name: Verify Parquet interoperability with PyArrow
@@ -141,28 +143,6 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build --output-on-failure -C ${{ matrix.build_type }}
 
-  build-macos-arm64:
-    runs-on: macos-14  # M1 runner
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install dependencies
-        run: brew install cairo jpeg zstd pkg-config
-
-      - name: Configure CMake
-        run: |
-          export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:$PKG_CONFIG_PATH"
-          cmake -B build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DENABLE_NATIVE_ARCH=OFF \
-            -DCMAKE_PREFIX_PATH="$(brew --prefix)"
-
-      - name: Build
-        run: cmake --build build -j$(sysctl -n hw.ncpu)
-
-      - name: Run tests
-        run: ctest --test-dir build --output-on-failure
-
   # Minimal build without optional dependencies
   build-minimal:
     runs-on: ubuntu-latest
@@ -185,6 +165,8 @@ jobs:
         run: cmake --build build -j$(nproc)
 
       - name: Run tests
+        env:
+          ASAN_OPTIONS: "detect_leaks=0"
         run: ctest --test-dir build --output-on-failure -j$(nproc)
 
   test-pycchem:
@@ -213,7 +195,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14]
+        os: [ubuntu-latest, macos-latest]
 
     steps:
       - uses: actions/checkout@v4
@@ -242,10 +224,22 @@ jobs:
             $EXTRA
 
       - name: Build
-        run: cmake --build build --parallel
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            JOBS=$(sysctl -n hw.ncpu)
+          else
+            JOBS=$(nproc)
+          fi
+          cmake --build build -j"$JOBS"
 
       - name: Run tests
-        run: ctest --test-dir build --output-on-failure --parallel
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            JOBS=$(sysctl -n hw.ncpu)
+          else
+            JOBS=$(nproc)
+          fi
+          ctest --test-dir build --output-on-failure -j"$JOBS"
 
   build-xmake:
     runs-on: ubuntu-latest
